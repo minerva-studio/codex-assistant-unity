@@ -69,20 +69,22 @@ Test projects: `markdown-proto-2` (GUI, has Pipeline installed, port 7800), `mar
   `{ answers: { questionId: { answers: [text] } } }` on the original server-request id. The composer is
   disabled while a question is pending. Pending requests are dropped on `turn/completed`, disconnect, send
   failure and shutdown.
-- Approvals: `OnServerRequest` also handles `item/commandExecution/requestApproval`,
-  `item/fileChange/requestApproval`, `item/permissions/requestApproval` and
-  `mcpServer/elicitation/request`. `CodexApprovalRequest` stores the request id, kind, thread/turn/item ids,
-  command/cwd/reason, available decisions, permission profile, file paths (looked up from the matching
-  `fileChange` item), or MCP schema details. `CodexAssistantWindow` shows one interaction at a time:
-  question first, then approval. Command/file responses are `{decision: accept|acceptForSession|decline|cancel}`;
-  permissions grant `{permissions: requestedProfile, scope: turn|session}` and deny `{permissions: {}}`;
-  MCP responses are `{action: accept|decline|cancel, content?}`.
+- Approvals: `OnServerRequest` handles `execCommandApproval`, `applyPatchApproval`,
+  `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`,
+  `item/permissions/requestApproval` and `mcpServer/elicitation/request`. `CodexApprovalRequest` stores the
+  request id, kind, legacy flag, thread/turn/item ids, command/cwd/reason, available decisions, permission
+  profile, file paths (looked up from the matching `fileChange` item, or mapped from legacy `fileChanges`),
+  or MCP schema details. `CodexAssistantWindow` shows one interaction at a time:
+  question first, then approval. New command/file responses are
+  `{decision: accept|acceptForSession|decline|cancel}`; legacy responses use the `ReviewDecision` union
+  (`approved`, `approved_for_session`, `{denied:{rejection}}`, `abort`). Permissions grant
+  `{permissions: requestedProfile, scope: turn|session}` and deny `{permissions: {}}`; MCP responses are
+  `{action: accept|decline|cancel, content?}`.
   The composer is disabled while any question or approval is pending. Pending approvals are cleared on
   `turn/completed`, disconnect, send failure and shutdown.
 - MCP elicitation forms support the standard `form` schema (string/number/boolean/enum/array fields, required
   fields) and `url` mode. `openai/userVerification` is shown but can only be declined/cancelled from the
-  window; non-standard OpenAI form schemas fall back to a decline card. Legacy approval methods are not
-  registered because `turn/start` uses the newer request methods.
+  window; non-standard OpenAI form schemas fall back to a decline card.
 - P1 live handlers in `OnNotification`:
   `item/commandExecution/outputDelta` appends `aggregatedOutput`;
   `item/commandExecution/terminalInteraction` records `terminalInput`;
@@ -91,13 +93,29 @@ Test projects: `markdown-proto-2` (GUI, has Pipeline installed, port 7800), `mar
   `item/plan/delta` appends plan text;
   `turn/plan/updated` creates the live `turnPlan` item;
   `turn/diff/updated` creates the live `turnDiff` item;
-  `command/exec/outputDelta`/`process/outputDelta` decode base64 and match a live command by process id;
-  `process/exited` records the exit code. All go through `MarkTranscriptChanged`, so the existing 50 ms
-  live throttle refreshes the Process group.
-- The terminal input row is rendered by `RenderCommand` only when a running command has a `processId` and a
-  `sendTerminalInput` callback was supplied. The window calls `CodexClient.WriteCommandInput`, which sends
-  `command/exec/write { processId, deltaBase64 }`. This is for turn-level PTY commands, not a general
-  `process/spawn` console.
+  `command/exec/outputDelta`/`process/outputDelta` are routed only to the workspace's terminal session,
+  which matches its connection-scoped processId/processHandle and decodes base64 using independent
+  stdout/stderr UTF-8 decoders; `process/exited` finishes only a matching local shell. All live-turn paths go through
+  `MarkTranscriptChanged`, so the existing 50 ms live throttle refreshes the Process group.
+- Terminal: the workspace owns `CodexTerminalSession`; `CodexConsoleWindow` binds its UI and remains the
+  serialized EditorWindow type, now titled Codex Terminal. Windows uses a persistent PowerShell PTY with
+  PSReadLine removed; macOS/Linux use bash. `StartSandboxedShell` uses `command/exec` and `StartLocalShell`
+  uses `process/spawn`, both with tty, initial size, no timeout and no server output cap. Commands/stdin
+  go directly to `command/exec/write` or `process/writeStdin`; no argv parser remains in the workspace.
+  The final `command/exec` response finishes a sandboxed shell; `process/exited` finishes a local shell.
+  Ctrl+C writes the PTY interrupt character. Restart terminates the old registered process before starting
+  its replacement, including requests made before registration. Generation checks ignore old callbacks.
+  A custom OSC prompt carries exit success and base64 UTF-8 cwd. `CodexTerminalBuffer` removes control
+  metadata, handles common VT cursor/erase/progress sequences and caps actual rendered text at 200k UTF-16
+  units (64 units per cell). It is a plain-text shell view, not a full TUI or SGR renderer.
+  The window polls for a replacement Assistant workspace every second while disconnected and snapshots
+  the old session's cwd before binding a new one. Folder selection can recover an exited shell, including
+  invalid initial cwd. Closing the window retains the shell; connection loss/domain reload creates a new
+  one and retains only the window's last cwd/draft/mode, not environment or running programs.
+- Conversation Process cards expose output and observed `terminalInput` history only. Their tool-owned
+  process ids are not connection-scoped standalone ids, so the former input field/callback was removed.
+  `CodexTextEditing.CaretAtEnd` shares the existing Unity text-editing utility reset between composer and
+  terminal input to clear stale cursor/selection indices after programmatic text changes.
 - `serverRequest/resolved` removes the matching question/approval by request id; this handles another client
   resolving the prompt and avoids a stale interaction card.
 - UI pass: `CodexPalette` now carries the dark/light surface hierarchy and accent colors. The toolbar uses a
@@ -161,10 +179,26 @@ Test projects: `markdown-proto-2` (GUI, has Pipeline installed, port 7800), `mar
   `CodexMarkdown` forwards the selected cwd to `PointerDownLinkTagEvent`; local links open an AssetDatabase
   asset or fall back to `EditorUtility.OpenWithDefaultApp`, while http(s)/mailto links use `Application.OpenURL`.
   `JoinUserContent` also renders structured `skill` and `mention` inputs for history written by other clients.
+- Unity context: the **Unity state** pill (`m_UnityContextButton`) toggles
+  `CodexPreferences.AttachUnityContext` (EditorPrefs `Minerva.Codex.AttachUnityContext`, default **off**). At
+  send time `CodexUnityContext.Capture()` builds a `<unity-context>` block with the Editor version/platform/play
+  state, active scene or prefab stage, selection (name, components, asset path), compile state and up to five
+  newest errors plus three newest warnings. Console access uses reflection over `UnityEditor.LogEntries` /
+  `LogEntry`; it forces the Log/Warning/Error toolbar bits on and clears the search text for the read, then
+  restores both. Slash commands are sent without the block, and `StripContext` removes it from queued rows
+  while the persisted queued message still carries it. In the transcript, `CodexItemRenderer` extracts a
+  leading block with `TryExtract`, renders a compact chip (`Summarize`) whose details label (`FormatDetails`)
+  expands on click, and passes the full raw text to the footer's Select/Copy. Before this, UMarkdown treated
+  `<unity-context>` as raw HTML and hid the whole block, leaving no visible sign that context was attached.
+  `UserText` is used by `CodexWorkspace.Parse`, `OnThreadStarted`, `ExtractUserText`, `DisplayTitle` and
+  the sidebar detail so previews, fallback titles and auto-title input start at the user's request; a preview
+  truncated before the closing tag falls back to "Unity state" instead of leaking the XML prefix.
 - Panel resizing: `BuildResizer` adds a five-pixel handle with a one-pixel grip on both sides of the content.
-  Pointer capture drives `m_SidebarWidth`/`m_AgentsWidth`; `ClampSidebarWidth`/`ClampAgentsWidth` keep at least
+  The right column has no fixed maximum width; drag/resize fitting reserve only the sidebar, two handles
+  and 320px transcript minimum. Its persisted preferred width is retained when fitting a smaller window.
+  Pointer capture drives `m_SidebarWidth`/`m_RightPanelWidth`; `ClampSidebarWidth`/`ClampRightPanelWidth` keep at least
   320px for the transcript. Widths persist under `Minerva.Codex.SidebarWidth` and
-  `Minerva.Codex.AgentsWidth`; the right handle is hidden whenever the subagent rail is hidden.
+  `Minerva.Codex.AgentsWidth`; the right handle is hidden whenever the shared right column is hidden.
 - IME positioning (Windows): UI Toolkit's own placement in 6000.3 hands the platform a caret position in
   element-local coordinates, so the candidate window lands at the top-left of the editor window. The working
   fix is `PlaceComposerImeWindow` in `CodexAssistantWindow`: while the window and the composer have focus, an
@@ -200,6 +234,10 @@ Test projects: `markdown-proto-2` (GUI, has Pipeline installed, port 7800), `mar
   set the `*NoValidation` indices instead. Do not "fix" this by setting only the text: the text is synced by
   `SetValueWithoutNotify`, but the caret is not, and the next insert then throws
   `ArgumentOutOfRangeException` from `DeleteSelection`.
+  The same reset now runs immediately after `SendComposer` clears the field (`PlaceComposerCaretAtEnd` plus a
+  scheduled repeat). Verified through reflection: after clearing a six-character draft the utilities reported
+  `cursor=6, select=6`; the reset moves both to 0, so the next typed character inserts at the start instead of
+  throwing from `ReplaceSelection`.
 - Markdown: `CodexMarkdownFactory` overrides `CodeBlock` and sets `WhiteSpace.PreWrap` on the `CodeContent`
   label. UI Toolkit's default `WhiteSpace.Normal` was collapsing every leading code indentation. Rich text
   stays enabled so UMarkdown's syntax color tags still render. `DecorateSkillTokens` wraps bare `$name`
@@ -251,7 +289,12 @@ Test projects: `markdown-proto-2` (GUI, has Pipeline installed, port 7800), `mar
   model/`sandboxPolicy`/approval.
 - The transcript follows the bottom while `m_FollowTranscript` is true. It is reset on a thread change or
   send, and cleared when the user scrolls away from the bottom; streaming updates then preserve their
-  position instead of yanking them down.
+  position instead of yanking them down. A single scheduled `RestoreScroll` is not sufficient: markdown,
+  images and a growing composer can change height after that callback. `GeometryChangedEvent` on the
+  ScrollView and its content re-runs `ScrollTranscriptToBottom` while following, and
+  `m_ProgrammaticTranscriptScroll` keeps programmatic offset assignments from clearing follow through the
+  scroller's `valueChanged`. Verified by appending and removing a 900px probe: follow stayed true and the
+  offset tracked 947 -> 1847 -> 947.
 - Auto-title: `OnThreadStarted` marks a user-created thread. Once its first turn is hydrated and idle,
   `MaybeStartAutoTitle` creates a read-only **ephemeral** thread with `AutoTitleModel` (or the conversation
   model) and a title prompt, collects the final agent message, sanitizes it to <=64 chars, and calls
@@ -327,9 +370,9 @@ Test projects: `markdown-proto-2` (GUI, has Pipeline installed, port 7800), `mar
 - The sidebar never steals the open conversation on a search/scope refresh. `SelectedThread` falls back to a
   cached thread entry when the selected thread is filtered out, so the header keeps its title.
 - Settings live in `EditorPrefs` under `Minerva.Codex.*`: context indicator (default **off**), show reasoning
-  (default on), show tool calls (default on), auto title (default **on**), title model (empty = conversation
-  model), and CODEX_HOME (empty = process default). CODEX_HOME is set as an environment variable when the
-  listener starts; changing it starts that home's listener and reconnects.
+  (default on), show tool calls (default on), attach Unity state (default **off**), auto title (default **on**),
+  title model (empty = conversation model), and CODEX_HOME (empty = process default). CODEX_HOME is set as an
+  environment variable when the listener starts; changing it starts that home's listener and reconnects.
 - `CodexPreferences.ReloadRequested` is the explicit backend reload path: it disposes/restarts the listener
   without changing the home, clearing models and reloading `config/read` + `model/list`. Settings exposes it
   as **Reconnect**; applying an unchanged CODEX_HOME also calls it so edits to `config.toml`/`models.json`
@@ -344,16 +387,134 @@ Test projects: `markdown-proto-2` (GUI, has Pipeline installed, port 7800), `mar
 
 ## Next tasks
 
-1. Thread-list paging: `thread/list` returns a cursor too; the sidebar still asks for 50 and drops the rest.
-   Add a **Load more** row at the bottom of the sidebar. (`thread/turns/list` paging is done.)
-2. Legacy `execCommandApproval` / `applyPatchApproval`, MCP device verification and non-standard OpenAI
-   elicitation forms.
-3. Standalone `command/exec` / `process/spawn` consoles and persisted plan/diff history panels.
-4. The IMM32 IME workaround is compiled out from 6000.6 on (`UNITY_6000_6_OR_NEWER`) on the assumption that
+Daily acceptance follow-up (2026-11-06): the composer now serializes raw draft text and image paths on
+the window. CodexImageAttachment serializes only its path; thumbnails are released on OnDisable and
+recreated by BuildComposer. Reference chips derive from restored raw text. Send/queue/steer take an
+optional completion callback; immediate rejection returns false without invoking it. Accepted requests
+clear the draft only after their final server acknowledgment (thread creation alone does not count).
+Failure retains input and attachments. The window locks draft editing while pending and invalidates the
+submission identity when readiness is lost or the window disables; late acknowledgments cannot clear
+a newer draft. Reconnection never replays input. Explicit workspace disposal cancels callbacks; do not
+fire disposed metadata callbacks into a replacement session. Connection write failures fail pending
+requests and notify disconnection, with close transitions serialized against sends by the same lock.
+Initialization callbacks also capture the originating client; a queued acknowledgment after disposal or
+replacement must not initialize the new session or dereference released workspace state.
+
+CodexAcceptanceSmokeTest.Run uses an inert memory RPC sink for submissions, verifies failure/ack paths,
+queue rehydration, steer fallback, new-thread failure, image draft serialization and closed writes. The
+fixture briefly performs the window's normal initial handshake, then detaches it before any submission.
+It queues an initialization acknowledgment before disposal to cover that race and fails on asynchronous
+Editor errors, including exceptions otherwise swallowed by EditorDispatcher.Pump.
+Measure reports bounded synthetic CPU construction/processing times, excluding later Editor layout:
+200 historical turns ~730ms; 200 deltas/20 live redraws ~385ms total, slowest ~35ms, historical visuals
+reused; 4000 terminal chunks ~448ms with 199920 retained UTF-16 units. A 2000-line full-file patch first
+build took ~1028ms (parse ~1ms, syntax ~535ms): this remains a one-time loading hotspot, not a claim of
+smooth frame performance. No virtualization/background-highlighting redesign was added in this pass.
+Native Play Mode toggling, deliberate live connection loss and an actual new inference turn were not
+performed against the user's active conversation. Recompilation exercised the active window lifecycle,
+and its restored draft/model remained consistent without leaking fixture thread ids into preferences.
+
+1. MCP device verification and non-standard OpenAI elicitation forms.
+2. Investigate persisted plan history separately. The Changes panel is implemented; aggregate turn diffs
+   are intentionally not cached as history.
+3. The IMM32 IME workaround is compiled out from 6000.6 on (`UNITY_6000_6_OR_NEWER`) on the assumption that
    UUM-143713 covers the candidate-window position; that assumption has not been checked on a 6.6+ editor.
-   Verify it there and remove the workaround if the position is correct; check macOS separately.
+   Verify it there and remove the workaround if the position is correct. macOS is not available on this
+   machine, so leave the macOS check for whoever can run it.
 
 ## Workflow that works on this machine
+
+Fast mode is derived from workspace service-tier state, not a separate saved boolean. Model metadata stores
+serviceTiers/defaultServiceTier; Fast uses the advertised priority/fast id. Config service_tier, thread resume
+and settings notifications update the override. Effective null falls through to the catalog default, then
+"default" (standard); Off is explicit "default" so it can override a Fast catalog default. Model changes
+clear Fast when the new model does not advertise it. Sticky settings update model/effort/tier together for
+queued turns, while explicit starts also send the effective tier. Request failures report application on the
+next manually started turn. Auto-title turns keep their prior inherited-speed behavior.
+Settings writes serialize per thread and coalesce waiting changes to the latest immutable intent. While a
+write is pending, server snapshots cannot overwrite that local selection; late resume uses the pending
+intent too. Acknowledgment drains the queued write even after navigation to another thread. Disconnect
+invalidates pending entries. This prevents rapid Fast On/Off from being reverted by an older notification.
+
+`CodexModelControl` observes workspace SettingsChanged/Changed while attached and removes both on detach.
+Its bottom SliderInt selects reasoning effort by advertised index; it never changes serviceTier. The top-left
+lightning toggles Fast, top-right reset selects DefaultEffort, and the center model button opens searchable
+selection then returns to the card. CreatePopup/PositionPopup share overlay ownership and placement between
+the custom card and searchable lists. The card leaves native slider keyboard handling intact and handles
+Escape locally. Range binding resets silently before a shrink so clamping cannot change workspace effort.
+`CodexModelButton` owns the collapsed entry's binding: optional white Fast lightning, literal model name,
+colored reasoning label and chevron. It observes workspace events only while attached; the window no longer
+builds a combined text label. Both entry and card share reasoning colors and lightning geometry.
+CodexFastModeSmokeTest covers metadata/defaults, switch submission, effort independence, unsupported models,
+resume/notification sync and the active-turn guard. Protocol capture uses an inert local pipe sink for start
+requests; the real app-server accepts Fast/standard settings on an isolated ephemeral thread without any
+turn generation. Do not infer latency or billing measurements from these checks.
+
+The right column now hosts Changes/Subagents tabs. `CodexAssistantWindow` owns its tab, visibility and
+width (the existing `Minerva.Codex.AgentsWidth` preference key is retained). `CodexChangesPanel.Refresh`
+reads workspace turns and retains only UI selection/scroll state. Each file record is keyed by item id
+and change index within its selected turn; duplicate paths are not merged. A matching live turn replaces
+its history copy. Synthetic aggregate patches require `IsRunning`, because a completed `LiveTurn` can
+remain present until history hydration succeeds. `Load earlier turns` uses the workspace's existing pager.
+The focused `Tools/Minerva/Codex/Check Changes Panel` smoke check opens and closes an isolated fixture
+window and sends no Codex message.
+
+Changes uses one continuous vertical reader for every record in the chosen turn. Scope is null for
+Latest (following new recorded turns), or a pinned historical turn id. The scope and optional file-jump
+menus reuse the window-owned searchable popup (eight visible rows). Cleaned turn text comes from
+`CodexWorkspace.ExtractUserText`. Each record view owns its folding state and is reconciled by record
+key within the rendered turn, retaining identity across refreshes; changing turn/thread resets it.
+File headers include path, counts, Open and Copy. Repeat edits are numbered rather than combined.
+Headers are single 26px rows, with paths in tooltips. Each original header is the record's last child,
+absolutely positioned above the body with reserved top padding. Its translate.y is clamped between zero
+and the record height minus header height, based on the shared scroll offset and record layout.y.
+Scrollbar, viewport and record geometry callbacks update the visual offset without writing scroll state
+or changing layout. No duplicate sticky controls or independently writable active-file state are kept.
+Only Changes requests whitespace-preserving wrapping from CodexPatchView; transcript patches retain
+their existing layout. Patch classification supplies counts; scope totals exclude the live aggregate,
+which starts folded and disappears at completion. Totals count recorded edits, including repeat edits,
+and do not claim a cumulative working-tree diff. Earlier-history loading remains reachable from an
+empty panel. Folding, direct file jumps, raw copy and 200-turn bounded scope rendering are covered
+by the focused Changes smoke check.
+Changes also provides Open for each record. Record paths remain actual file paths;
+PreviousPath is retained separately for rename display, while opening uses the destination. The shared
+CodexMarkdown.ResolveLocalPath resolves against SelectedCwd (or project root), handles file URIs and rejects
+malformed paths. Open rechecks file existence at activation, and aggregate diffs have no target. OpenLink
+only maps paths inside this project's exact Assets root to AssetDatabase, avoiding same-name asset opens
+from another project. Focused checks validate availability, relative/absolute/rename targets and activation
+after file disappearance without launching an external editor.
+
+Terminal accepts bare shell commands. Live Windows checks exercised `ls`, persistent variables and cwd,
+Unicode, actual input-field Enter, `Read-Host` stdin, Ctrl+C interrupt with the shell still alive, and both
+Sandboxed/Local modes. The bash path still needs a macOS/Linux host check. Reconnect cwd, shell
+exit/Folder recovery and combining-mark output bounds have targeted regressions. On this host, the app-server
+starts PowerShell in HOME for a missing initial cwd, so that case did not produce a real spawn failure.
+The exited-state recovery check uses an actual shell exit, then restarts at the selected valid directory.
+
+Use `style.unityFontDefinition = FontDefinition.FromFont(...)` for these native text surfaces: setting only
+`unityFont` resolved to Roboto Mono but still measured/rendered proportionally in 6000.3. Terminal's viewport
+must stretch inside its ScrollView, with stable scrollbar gutters. Otherwise output growth changes the PTY
+size and produces repeated ConPTY repaints. Character-cell dimensions are measured from the attached label;
+measuring before panel attachment produces DPI warnings. A real `ls` regression asserts each file row appears
+once, and repeated-i/repeated-M measurement asserts the font is actually monospaced.
+
+`CodexPatchView` is shared by Changes and transcript file/turn diffs. Parsed source rows separate old/new
+coordinates, diff markers and code text. Additions/deletions retain green/red backgrounds and markers;
+hunk headings are blue and file headers neutral. Source numbers follow hunk starts/counts, with blanks
+for unavailable sides. The existing ColorCode grammars/palette color reconstructed before/after streams
+independently, resetting at file/hunk gaps. Generated per-line color tags isolate every literal '<' using
+noparse, so source strings cannot become UI markup. Unknown languages remain plain. Runs of more than
+eight supplied context lines lazily fold the middle, retaining three at each end; expansion keys include
+file, segment and coordinates (or row position when coordinates are absent). No current-file reads fill
+missing history. Original patch strings remain the copy source. Focused checks: `CodexPatchSmokeTest`, `CodexChangesSmokeTest`, `CodexTerminalBufferSmokeTest`,
+`CodexTerminalSmokeTest`. The last also offers an isolated live PTY fixture; always call StopProtocol when done.
+
+`SetPatch(text, operation, path)` treats add/delete record payloads as whole-file content, with display-only +/−
+markers and green/red rows for every actual line, including blanks and diff-looking source text. The final
+newline does not invent an extra line. Update/live aggregate payloads keep unified-diff parsing. Both callers
+pass the record operation and destination path; aggregate patches infer paths from headers. The view's
+refresh comparison includes operation, path and theme, so identical text can change presentation correctly.
+Copy still uses the unmodified record payload. Patch/Changes smoke checks cover both surfaces.
 
 Unity CLI + Pipeline package are installed. Use them instead of killing the editor:
 

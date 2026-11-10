@@ -136,6 +136,106 @@ namespace Minerva.Codex
             Request("command/exec/write", parameters, _ => onResult?.Invoke(), onError);
         }
 
+        /// <summary>
+        /// Runs a persistent PTY shell in the server sandbox. The response is
+        /// deferred until the shell exits; output arrives through
+        /// <c>command/exec/outputDelta</c> notifications.
+        /// </summary>
+        public void StartSandboxedShell(
+            JArray command,
+            string cwd,
+            string processId,
+            JObject environment,
+            int columns,
+            int rows,
+            Action<JObject> onResult,
+            Action<string> onError)
+        {
+            var parameters = new JObject
+            {
+                ["command"] = command,
+                ["processId"] = processId,
+                ["tty"] = true,
+                ["disableTimeout"] = true,
+                ["disableOutputCap"] = true,
+                ["env"] = environment,
+                ["size"] = new JObject { ["cols"] = columns, ["rows"] = rows },
+            };
+            if (!string.IsNullOrEmpty(cwd))
+            {
+                parameters["cwd"] = cwd;
+            }
+
+            Request("command/exec", parameters, result => onResult?.Invoke(result as JObject), onError);
+        }
+
+        /// <summary>
+        /// Spawns an unsandboxed PTY shell on the app-server host. Output and exit
+        /// are delivered through <c>process/outputDelta</c> and
+        /// <c>process/exited</c>.
+        /// </summary>
+        public void StartLocalShell(
+            JArray command,
+            string cwd,
+            string processHandle,
+            JObject environment,
+            int columns,
+            int rows,
+            Action<JObject> onResult,
+            Action<string> onError)
+        {
+            var parameters = new JObject
+            {
+                ["command"] = command,
+                ["cwd"] = cwd ?? string.Empty,
+                ["processHandle"] = processHandle,
+                ["tty"] = true,
+                ["timeoutMs"] = JValue.CreateNull(),
+                ["outputBytesCap"] = JValue.CreateNull(),
+                ["env"] = environment,
+                ["size"] = new JObject { ["cols"] = columns, ["rows"] = rows },
+            };
+            Request("process/spawn", parameters, result => onResult?.Invoke(result as JObject), onError);
+        }
+
+        /// <summary>Writes literal UTF-8 input to a client-owned local PTY shell.</summary>
+        public void WriteProcessInput(string processHandle, string text, Action onResult, Action<string> onError)
+        {
+            Request("process/writeStdin", new JObject
+            {
+                ["processHandle"] = processHandle,
+                ["deltaBase64"] = Convert.ToBase64String(Encoding.UTF8.GetBytes(text)),
+            }, _ => onResult?.Invoke(), onError);
+        }
+
+        /// <summary>Updates the PTY viewport in character cells for a client-owned shell.</summary>
+        public void ResizeShell(string id, bool local, int columns, int rows, Action<string> onError)
+        {
+            Request(local ? "process/resizePty" : "command/exec/resize", new JObject
+            {
+                [local ? "processHandle" : "processId"] = id,
+                ["size"] = new JObject { ["cols"] = columns, ["rows"] = rows },
+            }, null, onError);
+        }
+
+        public void TerminateCommand(string processId, Action onResult, Action<string> onError)
+        {
+            Request(
+                "command/exec/terminate",
+                new JObject { ["processId"] = processId },
+                _ => onResult?.Invoke(),
+                onError);
+        }
+
+        public void KillProcess(string processHandle, Action onResult, Action<string> onError)
+        {
+            Request(
+                "process/kill",
+                new JObject { ["processHandle"] = processHandle },
+                _ => onResult?.Invoke(),
+                onError);
+        }
+
         public void ArchiveThread(string threadId, Action onResult, Action<string> onError)
         {
             var parameters = new JObject { ["threadId"] = threadId };
@@ -208,9 +308,11 @@ namespace Minerva.Codex
             Request("thread/resume", parameters, result => onResult?.Invoke(result as JObject), onError);
         }
 
+        /// <summary>Starts a thread. A null service tier inherits the server default; "default" requests standard speed.</summary>
         public void StartThread(
             string cwd,
             string model,
+            string serviceTier,
             string sandbox,
             JToken approvalPolicy,
             Action<JObject> onResult,
@@ -232,6 +334,8 @@ namespace Minerva.Codex
             {
                 parameters["sandbox"] = sandbox;
             }
+
+            if (serviceTier != null) parameters["serviceTier"] = serviceTier;
 
             AddIfPresent(parameters, "approvalPolicy", approvalPolicy);
             if (ephemeral)
@@ -328,29 +432,35 @@ namespace Minerva.Codex
         }
 
         /// <summary>
-        /// Updates the thread's sticky settings. This is the API path for changing
-        /// reasoning effort between turns; it avoids restarting the thread.
+        /// Updates sticky model, reasoning and speed settings without restarting the thread.
+        /// Null values are omitted; serviceTier "default" explicitly requests standard speed.
         /// </summary>
         public void UpdateThreadSettings(
             string threadId,
+            string model,
             string effort,
+            string serviceTier,
             Action<JObject> onResult,
             Action<string> onError)
         {
             var parameters = new JObject
             {
                 ["threadId"] = threadId,
-                ["effort"] = effort,
             };
+            if (model != null) parameters["model"] = model;
+            if (effort != null) parameters["effort"] = effort;
+            if (serviceTier != null) parameters["serviceTier"] = serviceTier;
 
             Request("thread/settings/update", parameters, result => onResult?.Invoke(result as JObject), onError);
         }
 
+        /// <summary>Starts a turn. A null service tier inherits the thread setting; "default" requests standard speed.</summary>
         public void StartTurn(
             string threadId,
             string text,
             string cwd,
             string model,
+            string serviceTier,
             string effort,
             JObject sandboxPolicy,
             JToken approvalPolicy,
@@ -378,6 +488,8 @@ namespace Minerva.Codex
             {
                 parameters["effort"] = effort;
             }
+
+            if (serviceTier != null) parameters["serviceTier"] = serviceTier;
 
             // Without this, GPT-family models can run with encrypted reasoning
             // and no plaintext summary in the persisted turn.

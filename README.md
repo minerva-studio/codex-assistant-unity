@@ -17,8 +17,8 @@ and the same one Codex Desktop lists in its sidebar (switch it to chronological 
 ## Status
 
 Conversation client with a composer, searchable/archivable thread navigation, collapsible reasoning and tool
-records, and a settings panel. Verified against Codex CLI 0.166.0 on Unity 6000.3. Approvals and Unity-side
-tools are next.
+records, approval cards, standalone terminal, right-side Changes/Subagents panels and a settings panel.
+Verified against Codex CLI 0.166.0 on Unity 6000.3.
 
 ## Features
 
@@ -28,13 +28,48 @@ tools are next.
   and keeps the archived id filtered, so a stale list response cannot bring the conversation back.
 - **New conversation** starts a thread on the first message without creating a zero-turn thread. After the
   first turn it generates a short title, using the conversation model or a separate title model from Settings.
+- Composer text and staged image paths survive script reloads; preview textures are recreated. Send,
+  queue and steer retain the draft until the server confirms the request. Rejection keeps the input for
+  retry; reconnect cancels the wait without automatically resending. Editing is locked while confirmation
+  is pending, preventing accidental duplicate submissions.
+- The combined model/effort control opens a compact card: current reasoning level above the model picker,
+  a discrete reasoning slider below, a **Fast** lightning button at top left, and default-effort reset at top
+  right. Slider stops come from the selected model's advertised levels. Fast uses the advertised speed tier
+  and shows its usage description on hover; it is disabled for unsupported models. Speed is independent
+  of reasoning and follows config/resume/settings updates. Off explicitly selects standard speed.
+  Its collapsed entry shows a white lightning when Fast is enabled, followed by the model name,
+  effort label in its level color and matching chevron; it does not append a separate Fast text label.
 - **Fork** copies the selected conversation into a new thread and opens it. The source conversation is
   unchanged.
 - Subagent tool calls and activity render as **Subagent** sections with **Open** buttons. Subagent threads
   are opened from their parent item, not listed as separate sidebar conversations; the header shows
   **← Parent** while viewing one.
-- A minimal **Subagents** rail on the right lists the selected conversation's agents with status, model and
-  current activity. Click a row to open that agent; the toolbar **Agents N** button hides/shows the rail.
+- The right column has **Changes / Subagents** tabs. Subagents lists the selected conversation's agents
+  with status, model and current activity. Click a row to open that agent; **Agents N** opens its tab.
+- **Changes** shows all recorded file edits in one turn as a continuous, scrollable diff. The top scope
+  menu defaults to **Latest turn**, following new recorded turns; choose a historical turn to pin it.
+  Each compact single-line header stays pinned while reading its file and yields to the next header.
+  Full paths are in the filename tooltip. Headers include addition/deletion counts, independent folding, **Open** and
+  **Copy** actions. Repeated edits remain separate and show their order; failed/declined changes keep
+  their status in an inline indicator. Colored operation symbols sit beside the filename; completed
+  status adds no extra row, and repeated-edit numbers stay in the title. The toolbar offers optional
+  file jumps and collapse/expand all. Long lines wrap while preserving source whitespace.
+  Earlier turns use the same history pagination as the transcript.
+  Its **Recorded** summary explicitly identifies tool records; hover for the coverage limit.
+  A running turn's aggregate snapshot starts folded, is excluded from per-file totals, and disappears
+  when the turn ends. Totals describe recorded edits, not a cumulative working-tree comparison.
+  Closing or switching right-side tabs preserves the Changes scope, folding and reading position. The column is resizable
+  up to the space available in the window, reserving 320px for the transcript; it has no fixed maximum width.
+  **Open** opens that record's current local file. Relative paths use the
+  conversation directory; renamed records open their destination. Missing files and aggregate diffs disable
+  Open. Unity assets use Unity's opener; other files use their default application.
+  Patches here and in the transcript show additions in green and deletions in red, with full-row backgrounds;
+  new files mark every content line as added, deleted files mark every content line as removed, and updates
+  use unified-diff syntax. Compact old/new gutters show source line numbers where the patch supplies them.
+  Supported file extensions use syntax colors; other files stay literal plain text. Long supplied unchanged
+  regions fold their middle with an Expand/Collapse control, keeping three context lines at each end.
+  Omitted source is not fetched from the current file. Copying retains the original text without display
+  markers, gutters, syntax markup or folding changes.
 - Running work has a pulsing hint: a dot in the toolbar, a dot on the active sidebar conversation, and
   pulsing dots on running subagent rows. Static green/yellow/red dots mark completed/failed agents.
   A historical subagent with a stale “running” state is shown as **idle** unless it appears in the current
@@ -44,9 +79,16 @@ tools are next.
   Stored `send_user_message_question_reply` messages render as a question / answer card instead of raw JSON.
 - Command, file-change and permission approval requests, plus MCP form/URL elicitations, use the same
   interaction card. The card shows the command/cwd, changed files or requested permissions and sends the
-  decision back to the app-server.
+  decision back to the app-server. Legacy `execCommandApproval` and `applyPatchApproval` requests use the
+  same cards.
 - Live command/file output, MCP progress, plan steps and the turn diff update inside Process while the turn
-  runs. A running command with a PTY process id gets an inline terminal input row.
+  runs. Conversation processes show output and observed terminal input as read-only history.
+- **Terminal** in the toolbar opens a persistent shell independent of conversations: PowerShell on Windows,
+  bash on macOS/Linux. Type `ls`, `cd`, pipes and other shell commands directly. The shell retains its working
+  directory and variables between submissions. Sandboxed mode uses `command/exec`; Local uses `process/spawn`
+  on the app-server host. The bottom input supports Enter to submit, Shift+Enter for a newline, Up/Down history,
+  and stdin while a program runs. Ctrl+C interrupts without restarting the shell. Folder, Restart, Clear
+  (Ctrl+L) and Copy are available above the selectable output. Closing the window keeps its shell alive.
 - Codex output is plain document text; only user input uses a compact, right-aligned bubble (max 68% of the
   transcript width). Process and approval/question surfaces remain cards because they are interaction
   containers.
@@ -80,6 +122,10 @@ tools are next.
 - Attach images from the same **+** menu, by dragging files onto the composer, or by capturing the Game view
   in Play Mode. Up to four thumbnails can be staged and removed before sending; messages send them as
   `localImage` inputs and render them inline on both sides.
+- **Unity state** in the composer attaches a live snapshot to each normal message: active scene or prefab
+  stage, current selection, compile state and the latest console errors/warnings. The snapshot is taken when
+  you send, so it includes edits made since the last message. In the transcript it collapses to a compact
+  **Unity state** chip; click to expand the snapshot. Slash commands are sent unchanged.
 - Dragging any non-image file into the composer inserts a file reference. Images and file-reference chips can
   be dragged back out to the Project window or Explorer. File and skill references also appear as removable
   chips directly below the composer; the text field remains the source of truth.
@@ -170,12 +216,17 @@ sends two real messages, one after creating a thread, and checks streaming and h
 - Subagent threads are not listed in the sidebar; open one from its parent's Subagent section, then use
   **← Parent** to return. The package does not add a manual "spawn subagent" button; the model decides when
   to delegate using the enabled `multi_agent` tools.
-- `request_user_input`, command/file-change/permission approvals and standard MCP form/URL elicitations are
-  handled. Legacy `execCommandApproval`/`applyPatchApproval`, MCP device verification and non-standard
-  OpenAI elicitation forms are not fully supported.
-- Plan/diff cards are live-turn state; they are not persisted as separate history panels. Standalone
-  `command/exec` and `process/spawn` sessions are not exposed by the window; terminal input is available
-  when a running `commandExecution` item exposes a PTY `processId`.
+- `request_user_input`, modern and legacy command/file-change approvals, permission approvals and standard
+  MCP form/URL elicitations are handled. MCP device verification and non-standard OpenAI elicitation forms
+  are not fully supported.
+- Changes shows app-server `fileChange` records, not the Git working tree or every filesystem/scene edit.
+  Shell and Unity-tool edits may have no such record. Historical per-file patches come from loaded history;
+  the live aggregate diff and turn-plan notifications are not cached as persistent history by this package.
+- Terminal uses a lightweight plain-text VT display for shell output, progress and cursor/erase sequences;
+  full-screen TUIs, ANSI text styling and history reflow on resize are not implemented. Output is capped at
+  200,000 UTF-16 units. Disconnecting or domain reload starts a new shell and restores the last directory;
+  variables and active programs do not survive that connection change. Windows PowerShell was exercised
+  live; the macOS/Linux bash path has not been verified on a host running those platforms.
 - A CODEX_HOME change restarts the app-server. That home has its own threads, auth and model provider; moving
   between homes does not migrate conversations.
 - The context indicator needs a token-usage notification. It shows `ctx —` until the conversation has run a

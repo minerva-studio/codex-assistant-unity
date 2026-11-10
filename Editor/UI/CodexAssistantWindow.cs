@@ -20,13 +20,12 @@ namespace Minerva.Codex
     {
         const string LastThreadKey = "Minerva.Codex.LastThread";
         const string SidebarWidthKey = "Minerva.Codex.SidebarWidth";
-        const string AgentsWidthKey = "Minerva.Codex.AgentsWidth";
+        const string RightPanelWidthKey = "Minerva.Codex.AgentsWidth";
         const float DefaultSidebarWidth = 292f;
-        const float DefaultAgentsWidth = 250f;
+        const float DefaultRightPanelWidth = 360f;
         const float MinSidebarWidth = 230f;
         const float MaxSidebarWidth = 460f;
-        const float MinAgentsWidth = 200f;
-        const float MaxAgentsWidth = 420f;
+        const float MinRightPanelWidth = 240f;
         const float MinTranscriptWidth = 320f;
 
         const string ScopeProject = "This project";
@@ -56,11 +55,14 @@ namespace Minerva.Codex
         VisualElement m_AttachmentStrip;
         VisualElement m_ReferenceChipStrip;
         readonly List<ReferenceChip> m_ReferenceChips = new List<ReferenceChip>();
-        readonly List<CodexImageAttachment> m_Attachments = new List<CodexImageAttachment>();
+        [SerializeField] List<CodexImageAttachment> m_Attachments = new List<CodexImageAttachment>();
+        [SerializeField] string m_DraftText = string.Empty;
+        bool m_Submitting;
+        int m_SubmissionVersion;
         int m_ReferenceTriggerIndex = -1;
         Button m_ModelButton;
-        Button m_EffortButton;
         Button m_SandboxButton;
+        Button m_UnityContextButton;
         VisualElement m_ContextIndicator;
         VisualElement m_ContextDot;
         Label m_ContextLabel;
@@ -72,18 +74,24 @@ namespace Minerva.Codex
         VisualElement m_QuestionPanel;
         VisualElement m_Sidebar;
         VisualElement m_SidebarResizer;
-        VisualElement m_AgentsResizer;
+        VisualElement m_RightPanelResizer;
         float m_SidebarWidth = DefaultSidebarWidth;
-        float m_AgentsWidth = DefaultAgentsWidth;
+        float m_RightPanelWidth = DefaultRightPanelWidth;
         float m_ResizeStartX;
         float m_ResizeStartWidth;
         int m_ResizePointerId = -1;
-        VisualElement m_AgentsPanel;
+        VisualElement m_RightPanel;
         ScrollView m_AgentsList;
         Label m_AgentsCountLabel;
         Button m_AgentsButton;
+        Button m_ChangesButton;
+        Button m_ChangesTab;
+        Button m_SubagentsTab;
+        VisualElement m_SubagentsView;
+        CodexChangesPanel m_ChangesPanel;
         CodexPulseDot m_WorkingDot;
-        bool m_AgentsPanelCollapsed;
+        RightPanelDisplay m_RightPanelDisplay;
+        RightPanelTab m_RightTab = RightPanelTab.Subagents;
         string m_AgentsSignature;
         VisualElement m_Popup;
         VisualElement m_PopupScrim;
@@ -95,14 +103,20 @@ namespace Minerva.Codex
         EventCallback<KeyUpEvent> m_PopupKeyUpHandler;
 
         bool m_FollowTranscript = true;
+        bool m_ProgrammaticTranscriptScroll;
         string m_LastTranscriptThreadId;
         int m_LastTurnCount;
         bool m_ShowContextIndicator;
         bool m_ShowReasoning = true;
         bool m_ShowToolCalls = true;
+        bool m_AttachUnityContext;
         string m_CodexHome;
 
-        sealed class PopupItem
+        enum RightPanelTab { Changes, Subagents }
+        enum RightPanelDisplay { Automatic, Open, Closed }
+
+        /// <summary>A labeled action for the window-owned searchable popup.</summary>
+        internal sealed class PopupItem
         {
             public string Label;
             public bool Selected;
@@ -141,20 +155,26 @@ namespace Minerva.Codex
             window.Show();
         }
 
+        internal CodexWorkspace Workspace => m_Workspace;
+
+        void OpenConsole()
+        {
+            CodexConsoleWindow.Open(m_Workspace);
+        }
+
         void OnEnable()
         {
             m_ShowContextIndicator = CodexPreferences.ShowContextIndicator;
             m_ShowReasoning = CodexPreferences.ShowReasoning;
             m_ShowToolCalls = CodexPreferences.ShowToolCalls;
+            m_AttachUnityContext = CodexPreferences.AttachUnityContext;
             m_CodexHome = CodexPreferences.CodexHome;
             m_SidebarWidth = Mathf.Clamp(
                 EditorPrefs.GetFloat(SidebarWidthKey, DefaultSidebarWidth),
                 MinSidebarWidth,
                 MaxSidebarWidth);
-            m_AgentsWidth = Mathf.Clamp(
-                EditorPrefs.GetFloat(AgentsWidthKey, DefaultAgentsWidth),
-                MinAgentsWidth,
-                MaxAgentsWidth);
+            m_RightPanelWidth = Math.Max(MinRightPanelWidth,
+                EditorPrefs.GetFloat(RightPanelWidthKey, DefaultRightPanelWidth));
             CodexPreferences.Changed += OnPreferencesChanged;
             CodexPreferences.ReloadRequested += OnBackendReloadRequested;
             EditorApplication.update += PlaceComposerImeWindow;
@@ -176,7 +196,10 @@ namespace Minerva.Codex
         void OnDisable()
         {
             ClosePopup();
-            ClearAttachments();
+            // Paths/text are the serialized draft; only disposable preview textures belong to this UI lifetime.
+            foreach (CodexImageAttachment attachment in m_Attachments) attachment.Dispose();
+            m_Submitting = false;
+            m_SubmissionVersion++;
             EditorApplication.update -= PlaceComposerImeWindow;
             CodexPreferences.Changed -= OnPreferencesChanged;
             CodexPreferences.ReloadRequested -= OnBackendReloadRequested;
@@ -210,8 +233,12 @@ namespace Minerva.Codex
             main.Add(BuildSidebar());
             main.Add(BuildSidebarResizer());
             main.Add(BuildContent());
-            main.Add(BuildAgentsResizer());
-            main.Add(BuildAgentsPanel());
+            main.Add(BuildRightPanelResizer());
+            main.Add(BuildRightPanel());
+            main.RegisterCallback<GeometryChangedEvent>(evt =>
+            {
+                if (evt.newRect.width != evt.oldRect.width) FitColumnWidths(evt.newRect.width);
+            });
         }
 
         VisualElement BuildToolbar()
@@ -267,7 +294,18 @@ namespace Minerva.Codex
             m_SettingsButton.tooltip = "Display and composer preferences";
             toolbar.Add(m_SettingsButton);
 
-            m_AgentsButton = new Button(ToggleAgentsPanel) { text = "Agents" };
+            var consoleButton = new Button(OpenConsole) { text = "Terminal" };
+            StyleGhostButton(consoleButton);
+            consoleButton.tooltip = "Open a persistent shell terminal";
+            toolbar.Add(consoleButton);
+
+            m_ChangesButton = new Button(() => ToggleRightPanel(RightPanelTab.Changes)) { text = "Changes" };
+            StyleAccentSoftButton(m_ChangesButton);
+            m_ChangesButton.style.marginLeft = 6;
+            m_ChangesButton.tooltip = "Inspect recorded file edits for this conversation";
+            toolbar.Add(m_ChangesButton);
+
+            m_AgentsButton = new Button(() => ToggleRightPanel(RightPanelTab.Subagents)) { text = "Agents" };
             StyleAccentSoftButton(m_AgentsButton);
             m_AgentsButton.style.marginLeft = 6;
             m_AgentsButton.style.flexShrink = 0;
@@ -350,11 +388,11 @@ namespace Minerva.Codex
             return m_SidebarResizer;
         }
 
-        VisualElement BuildAgentsResizer()
+        VisualElement BuildRightPanelResizer()
         {
-            m_AgentsResizer = BuildResizer("codex-agents-resizer", false);
-            m_AgentsResizer.style.display = DisplayStyle.None;
-            return m_AgentsResizer;
+            m_RightPanelResizer = BuildResizer("codex-right-panel-resizer", false);
+            m_RightPanelResizer.style.display = DisplayStyle.None;
+            return m_RightPanelResizer;
         }
 
         VisualElement BuildResizer(string name, bool sidebar)
@@ -369,7 +407,7 @@ namespace Minerva.Codex
             handle.style.backgroundColor = Color.clear;
             handle.tooltip = sidebar
                 ? "Drag to resize conversations"
-                : "Drag to resize subagents";
+                : "Drag to resize Changes / Subagents";
 
             var line = new VisualElement();
             line.style.width = 1;
@@ -387,7 +425,7 @@ namespace Minerva.Codex
 
                 m_ResizePointerId = evt.pointerId;
                 m_ResizeStartX = evt.position.x;
-                m_ResizeStartWidth = sidebar ? m_SidebarWidth : m_AgentsWidth;
+                m_ResizeStartWidth = sidebar ? m_SidebarWidth : m_RightPanelWidth;
                 line.style.backgroundColor = CodexPalette.Accent;
                 handle.CapturePointer(evt.pointerId);
                 evt.StopPropagation();
@@ -411,10 +449,10 @@ namespace Minerva.Codex
                 }
                 else
                 {
-                    m_AgentsWidth = ClampAgentsWidth(m_ResizeStartWidth - delta);
-                    if (m_AgentsPanel != null)
+                    m_RightPanelWidth = ClampRightPanelWidth(m_ResizeStartWidth - delta);
+                    if (m_RightPanel != null)
                     {
-                        m_AgentsPanel.style.width = m_AgentsWidth;
+                        m_RightPanel.style.width = m_RightPanelWidth;
                     }
                 }
 
@@ -466,25 +504,39 @@ namespace Minerva.Codex
             }
 
             EditorPrefs.SetFloat(SidebarWidthKey, m_SidebarWidth);
-            EditorPrefs.SetFloat(AgentsWidthKey, m_AgentsWidth);
+            EditorPrefs.SetFloat(RightPanelWidthKey, m_RightPanelWidth);
         }
 
         float ClampSidebarWidth(float width)
         {
-            bool agentsVisible = m_AgentsPanel != null &&
-                                 m_AgentsPanel.style.display.value == DisplayStyle.Flex;
+            bool rightVisible = m_RightPanel != null &&
+                                 m_RightPanel.style.display.value == DisplayStyle.Flex;
             float available = rootVisualElement.layout.width -
                               MinTranscriptWidth -
-                              (agentsVisible ? m_AgentsWidth : 0f);
+                              (rightVisible ? m_RightPanel.resolvedStyle.width + 10 : 5);
             float upper = Mathf.Clamp(available, MinSidebarWidth, MaxSidebarWidth);
             return Mathf.Clamp(width, MinSidebarWidth, upper);
         }
 
-        float ClampAgentsWidth(float width)
+        float ClampRightPanelWidth(float width)
         {
-            float available = rootVisualElement.layout.width - MinTranscriptWidth - m_SidebarWidth;
-            float upper = Mathf.Clamp(available, MinAgentsWidth, MaxAgentsWidth);
-            return Mathf.Clamp(width, MinAgentsWidth, upper);
+            float available = rootVisualElement.layout.width - MinTranscriptWidth - m_Sidebar.resolvedStyle.width - 10;
+            float upper = Math.Max(MinRightPanelWidth, available);
+            return Mathf.Clamp(width, MinRightPanelWidth, upper);
+        }
+
+        void FitColumnWidths(float width)
+        {
+            bool rightVisible = m_RightPanel.style.display.value == DisplayStyle.Flex;
+            float available = width - MinTranscriptWidth - (rightVisible ? 10 : 5);
+            float sidebarMax = Math.Max(MinSidebarWidth, available - (rightVisible ? MinRightPanelWidth : 0));
+            float sidebar = Mathf.Clamp(m_SidebarWidth, MinSidebarWidth, Math.Min(MaxSidebarWidth, sidebarMax));
+            m_Sidebar.style.width = sidebar;
+            if (rightVisible)
+            {
+                float rightMax = Math.Max(MinRightPanelWidth, available - sidebar);
+                m_RightPanel.style.width = Mathf.Clamp(m_RightPanelWidth, MinRightPanelWidth, rightMax);
+            }
         }
 
         VisualElement BuildSidebar()
@@ -750,7 +802,14 @@ namespace Minerva.Codex
             m_Transcript.verticalScrollerVisibility = ScrollerVisibility.Auto;
             m_Transcript.horizontalScrollerVisibility = ScrollerVisibility.Hidden;
             m_Transcript.verticalScroller.valueChanged += _ =>
-                m_FollowTranscript = IsTranscriptAtBottom();
+            {
+                if (!m_ProgrammaticTranscriptScroll)
+                {
+                    m_FollowTranscript = IsTranscriptAtBottom();
+                }
+            };
+            m_Transcript.RegisterCallback<GeometryChangedEvent>(OnTranscriptGeometryChanged);
+            m_Transcript.contentContainer.RegisterCallback<GeometryChangedEvent>(OnTranscriptGeometryChanged);
             content.Add(m_Transcript);
 
             m_QuestionPanel = new VisualElement();
@@ -776,16 +835,16 @@ namespace Minerva.Codex
             return content;
         }
 
-        VisualElement BuildAgentsPanel()
+        VisualElement BuildRightPanel()
         {
-            m_AgentsPanel = new VisualElement { name = "codex-agents" };
-            m_AgentsPanel.style.width = m_AgentsWidth;
-            m_AgentsPanel.style.flexShrink = 0;
-            m_AgentsPanel.style.flexDirection = FlexDirection.Column;
-            m_AgentsPanel.style.backgroundColor = CodexPalette.Sidebar;
-            m_AgentsPanel.style.borderLeftWidth = 1;
-            m_AgentsPanel.style.borderLeftColor = CodexPalette.Border;
-            m_AgentsPanel.style.display = DisplayStyle.None;
+            m_RightPanel = new VisualElement { name = "codex-right-panel" };
+            m_RightPanel.style.width = m_RightPanelWidth;
+            m_RightPanel.style.flexShrink = 0;
+            m_RightPanel.style.flexDirection = FlexDirection.Column;
+            m_RightPanel.style.backgroundColor = CodexPalette.Sidebar;
+            m_RightPanel.style.borderLeftWidth = 1;
+            m_RightPanel.style.borderLeftColor = CodexPalette.Border;
+            m_RightPanel.style.display = DisplayStyle.None;
 
             var header = new VisualElement();
             header.style.flexDirection = FlexDirection.Row;
@@ -797,29 +856,25 @@ namespace Minerva.Codex
             header.style.borderBottomWidth = 1;
             header.style.borderBottomColor = CodexPalette.Border;
 
-            var title = new Label("SUBAGENTS");
-            title.style.fontSize = 8;
-            title.style.unityFontStyleAndWeight = FontStyle.Bold;
-            title.style.color = CodexPalette.TextDim;
-            header.Add(title);
-
-            m_AgentsCountLabel = new Label(string.Empty);
-            m_AgentsCountLabel.style.fontSize = 9;
-            m_AgentsCountLabel.style.color = CodexPalette.Muted;
-            m_AgentsCountLabel.style.marginLeft = 6;
-            m_AgentsCountLabel.style.flexGrow = 1;
-            header.Add(m_AgentsCountLabel);
+            m_ChangesTab = new Button(() => OpenRightTab(RightPanelTab.Changes)) { name = "codex-changes-tab", text = "Changes" };
+            m_SubagentsTab = new Button(() => OpenRightTab(RightPanelTab.Subagents)) { name = "codex-subagents-tab", text = "Subagents" };
+            StyleGhostButton(m_ChangesTab);
+            StyleGhostButton(m_SubagentsTab);
+            header.Add(m_ChangesTab);
+            header.Add(m_SubagentsTab);
+            var spacer = new VisualElement();
+            spacer.style.flexGrow = 1;
+            header.Add(spacer);
 
             var collapse = new Button(() =>
             {
-                m_AgentsPanelCollapsed = true;
-                m_AgentsSignature = null;
-                RefreshAgentsPanel();
+                m_RightPanelDisplay = RightPanelDisplay.Closed;
+                RefreshRightPanel();
             })
             {
                 text = "×",
             };
-            collapse.tooltip = "Hide subagents";
+            collapse.tooltip = "Hide the right panel";
             collapse.style.width = 18;
             collapse.style.height = 18;
             collapse.style.minWidth = 18;
@@ -840,22 +895,43 @@ namespace Minerva.Codex
             m_AgentsList.style.paddingTop = 8;
             m_AgentsList.horizontalScrollerVisibility = ScrollerVisibility.Hidden;
 
-            m_AgentsPanel.Add(header);
-            m_AgentsPanel.Add(m_AgentsList);
+            m_RightPanel.Add(header);
+            m_ChangesPanel = new CodexChangesPanel((anchor, title, items) =>
+                ShowPopup(anchor, title, Mathf.Min(440f, rootVisualElement.layout.width - 16f), items, true));
+            m_RightPanel.Add(m_ChangesPanel);
+            m_SubagentsView = new VisualElement { name = "codex-subagents-view" };
+            m_SubagentsView.style.flexGrow = 1;
+            m_SubagentsView.style.minHeight = 0;
+            m_AgentsCountLabel = new Label();
+            m_AgentsCountLabel.style.fontSize = 10;
+            m_AgentsCountLabel.style.color = CodexPalette.Muted;
+            m_AgentsCountLabel.style.marginLeft = 12;
+            m_AgentsCountLabel.style.marginTop = 10;
+            m_SubagentsView.Add(m_AgentsCountLabel);
+            m_SubagentsView.Add(m_AgentsList);
+            m_RightPanel.Add(m_SubagentsView);
             m_AgentsSignature = null;
-            return m_AgentsPanel;
+            return m_RightPanel;
         }
 
-        void ToggleAgentsPanel()
+        void ToggleRightPanel(RightPanelTab tab)
         {
-            m_AgentsPanelCollapsed = !m_AgentsPanelCollapsed;
-            m_AgentsSignature = null;
-            RefreshAgentsPanel();
+            bool visible = m_RightPanel.style.display.value == DisplayStyle.Flex;
+            m_RightPanelDisplay = visible && m_RightTab == tab ? RightPanelDisplay.Closed : RightPanelDisplay.Open;
+            m_RightTab = tab;
+            RefreshRightPanel();
         }
 
-        void RefreshAgentsPanel()
+        void OpenRightTab(RightPanelTab tab)
         {
-            if (m_AgentsPanel == null || m_AgentsButton == null)
+            m_RightTab = tab;
+            m_RightPanelDisplay = RightPanelDisplay.Open;
+            RefreshRightPanel();
+        }
+
+        void RefreshRightPanel()
+        {
+            if (m_RightPanel == null || m_AgentsButton == null)
             {
                 return;
             }
@@ -878,14 +954,24 @@ namespace Minerva.Codex
             if (count > 0)
             {
                 m_AgentsButton.text = running > 0 ? $"Agents {count} · {running} running" : $"Agents {count}";
-                m_AgentsButton.tooltip = m_AgentsPanelCollapsed ? "Show subagents" : "Hide subagents";
+                m_AgentsButton.tooltip = "Show subagents for this conversation";
             }
 
-            bool visible = count > 0 && !m_AgentsPanelCollapsed;
-            m_AgentsPanel.style.display = visible ? DisplayStyle.Flex : DisplayStyle.None;
-            if (m_AgentsResizer != null)
+            bool visible = m_RightPanelDisplay == RightPanelDisplay.Open ||
+                           (m_RightPanelDisplay == RightPanelDisplay.Automatic && count > 0);
+            bool changes = visible && m_RightTab == RightPanelTab.Changes;
+            // Save the Changes reading position before hiding its parent column.
+            m_ChangesPanel.SetVisible(changes);
+            m_SubagentsView.style.display = visible && !changes ? DisplayStyle.Flex : DisplayStyle.None;
+            m_RightPanel.style.display = visible ? DisplayStyle.Flex : DisplayStyle.None;
+            FitColumnWidths(rootVisualElement.layout.width);
+            m_ChangesTab.style.backgroundColor = m_RightTab == RightPanelTab.Changes ? CodexPalette.AccentSoft : Color.clear;
+            m_ChangesTab.style.color = m_RightTab == RightPanelTab.Changes ? CodexPalette.Accent : CodexPalette.Muted;
+            m_SubagentsTab.style.backgroundColor = m_RightTab == RightPanelTab.Subagents ? CodexPalette.AccentSoft : Color.clear;
+            m_SubagentsTab.style.color = m_RightTab == RightPanelTab.Subagents ? CodexPalette.Accent : CodexPalette.Muted;
+            if (m_RightPanelResizer != null)
             {
-                m_AgentsResizer.style.display = visible ? DisplayStyle.Flex : DisplayStyle.None;
+                m_RightPanelResizer.style.display = visible ? DisplayStyle.Flex : DisplayStyle.None;
             }
 
             if (!visible)
@@ -893,9 +979,15 @@ namespace Minerva.Codex
                 return;
             }
 
+            if (changes)
+            {
+                m_ChangesPanel.Refresh(m_Workspace);
+                return;
+            }
+
             m_AgentsCountLabel.text = running > 0
-                ? $"{running} running · {count}"
-                : count.ToString();
+                ? $"{running} running · {count} subagents"
+                : count > 0 ? $"{count} subagents" : "No subagents recorded for this conversation.";
 
             var signature = new System.Text.StringBuilder();
             foreach (CodexSubagentInfo agent in agents)
@@ -1017,6 +1109,12 @@ namespace Minerva.Codex
 
         VisualElement BuildComposer()
         {
+            for (int index = 0; index < m_Attachments.Count; index++)
+            {
+                if (m_Attachments[index].Thumbnail != null) continue;
+                var restored = CodexImageAttachment.TryLoad(m_Attachments[index].Path);
+                if (restored != null) m_Attachments[index] = restored;
+            }
             var composer = new VisualElement();
             composer.style.flexShrink = 0;
             composer.style.backgroundColor = CodexPalette.Panel;
@@ -1067,7 +1165,7 @@ namespace Minerva.Codex
             m_ComposerCard.RegisterCallback<DragPerformEvent>(OnComposerDragPerform);
             m_ComposerCard.RegisterCallback<DragExitedEvent>(_ => ResetComposerDragStyle());
 
-            m_Composer = new TextField { multiline = true, name = "codex-composer" };
+            m_Composer = new TextField { multiline = true, name = "codex-composer", value = m_DraftText };
             // Keep the composer on legacy Text Core. UI Toolkit's Advanced Text
             // Generator has known caret/IME positioning defects; the transcript
             // can keep ATG, but the input field needs a correct composition cursor.
@@ -1086,8 +1184,9 @@ namespace Minerva.Codex
             m_Composer.textEdition.hidePlaceholderOnFocus = true;
             m_Composer.tooltip = "Enter to send · Shift+Enter for a new line · @, $ or / for references";
             m_Composer.RegisterCallback<KeyDownEvent>(OnComposerKeyDown, TrickleDown.TrickleDown);
-            m_Composer.RegisterValueChangedCallback(_ =>
+            m_Composer.RegisterValueChangedCallback(evt =>
             {
+                m_DraftText = evt.newValue;
                 UpdateComposer();
                 MaybeShowReferencePicker();
                 RebuildReferenceChips();
@@ -1166,6 +1265,8 @@ namespace Minerva.Codex
             m_SandboxButton = AddPill(actions, "codex-sandbox", "Sandbox");
             m_SandboxButton.clicked += ShowSandboxMenu;
 
+            BuildUnityContextButton(actions);
+
             var spacer = new VisualElement();
             spacer.style.flexGrow = 1;
             actions.Add(spacer);
@@ -1210,11 +1311,8 @@ namespace Minerva.Codex
             m_ContextIndicator.Add(m_ContextLabel);
             actions.Add(m_ContextIndicator);
 
-            m_ModelButton = AddPill(actions, "codex-model", "Model");
-            m_ModelButton.clicked += ShowModelMenu;
-
-            m_EffortButton = AddPill(actions, "codex-effort", "Reasoning effort");
-            m_EffortButton.clicked += ShowEffortMenu;
+            m_ModelButton = new CodexModelButton(m_Workspace, ShowModelControl);
+            actions.Add(m_ModelButton);
 
             m_ActionButton = new Button(OnComposerAction) { text = "Send", name = "codex-action" };
             m_ActionButton.style.height = 30;
@@ -1235,7 +1333,10 @@ namespace Minerva.Codex
             m_ActionButton.style.unityFontStyleAndWeight = FontStyle.Bold;
             actions.Add(m_ActionButton);
 
+            RebuildAttachments();
+            RebuildReferenceChips();
             UpdateSettingsBar();
+            UpdateUnityContextButton();
             UpdateComposer();
             UpdateContextIndicator();
 
@@ -1245,6 +1346,24 @@ namespace Minerva.Codex
         Button AddPill(VisualElement parent, string name, string tooltip)
         {
             var button = new Button { name = name, tooltip = tooltip };
+            StylePill(button);
+            button.RegisterCallback<MouseEnterEvent>(_ =>
+            {
+                if (button.enabledSelf)
+                {
+                    button.style.backgroundColor = CodexPalette.PillHover;
+                }
+            });
+            button.RegisterCallback<MouseLeaveEvent>(_ =>
+            {
+                button.style.backgroundColor = CodexPalette.Pill;
+            });
+            parent.Add(button);
+            return button;
+        }
+
+        static void StylePill(Button button)
+        {
             button.style.height = 26;
             button.style.minWidth = 28;
             button.style.paddingLeft = 10;
@@ -1268,19 +1387,58 @@ namespace Minerva.Codex
             button.style.color = CodexPalette.Text;
             button.style.fontSize = 10;
             button.style.unityTextAlign = TextAnchor.MiddleLeft;
-            button.RegisterCallback<MouseEnterEvent>(_ =>
+        }
+
+        void BuildUnityContextButton(VisualElement parent)
+        {
+            m_UnityContextButton = new Button(ToggleUnityContext)
             {
-                if (button.enabledSelf)
+                name = "codex-unity-context",
+                text = "Unity state",
+            };
+            StylePill(m_UnityContextButton);
+            m_UnityContextButton.RegisterCallback<MouseEnterEvent>(_ =>
+            {
+                if (m_UnityContextButton.enabledSelf && !m_AttachUnityContext)
                 {
-                    button.style.backgroundColor = CodexPalette.PillHover;
+                    m_UnityContextButton.style.backgroundColor = CodexPalette.PillHover;
                 }
             });
-            button.RegisterCallback<MouseLeaveEvent>(_ =>
+            m_UnityContextButton.RegisterCallback<MouseLeaveEvent>(_ => UpdateUnityContextButton());
+            parent.Add(m_UnityContextButton);
+            UpdateUnityContextButton();
+        }
+
+        void UpdateUnityContextButton()
+        {
+            if (m_UnityContextButton == null)
             {
-                button.style.backgroundColor = CodexPalette.Pill;
-            });
-            parent.Add(button);
-            return button;
+                return;
+            }
+
+            Color border = m_AttachUnityContext ? CodexPalette.Accent : CodexPalette.PillBorder;
+            m_UnityContextButton.style.backgroundColor = m_AttachUnityContext
+                ? CodexPalette.AccentSoft
+                : CodexPalette.Pill;
+            m_UnityContextButton.style.color = m_AttachUnityContext
+                ? CodexPalette.Accent
+                : CodexPalette.Text;
+            m_UnityContextButton.style.borderTopColor = border;
+            m_UnityContextButton.style.borderBottomColor = border;
+            m_UnityContextButton.style.borderLeftColor = border;
+            m_UnityContextButton.style.borderRightColor = border;
+            m_UnityContextButton.tooltip = m_AttachUnityContext
+                ? "Unity state is attached to each message: scene, selection, compile state and recent console " +
+                  "errors. Click to stop attaching it."
+                : "Attach the current Unity Editor state to each message: scene, selection, compile state and " +
+                  "recent console errors.";
+        }
+
+        void ToggleUnityContext()
+        {
+            CodexPreferences.AttachUnityContext = !m_AttachUnityContext;
+            m_AttachUnityContext = CodexPreferences.AttachUnityContext;
+            UpdateUnityContextButton();
         }
 
         void StyleComposerInput()
@@ -1363,7 +1521,11 @@ namespace Minerva.Codex
                 {
                     Label = string.IsNullOrEmpty(model.DisplayName) ? id : model.DisplayName,
                     Selected = selected,
-                    Action = () => m_Workspace?.SetModel(id),
+                    Action = () =>
+                    {
+                        m_Workspace?.SetModel(id);
+                        ShowModelControl();
+                    },
                 });
             }
 
@@ -1373,7 +1535,7 @@ namespace Minerva.Codex
                 {
                     Label = m_Workspace.SelectedModel,
                     Selected = true,
-                    Action = () => { },
+                    Action = ShowModelControl,
                 });
             }
             else if (items.Count == 0)
@@ -1386,34 +1548,28 @@ namespace Minerva.Codex
                 });
             }
 
-            ShowPopup(m_ModelButton, "Model", 300, items, true);
+            ShowPopup(m_ModelButton, "Model", 320, items, true);
         }
 
-        void ShowEffortMenu()
+        void ShowModelControl()
         {
-            if (m_Workspace == null)
+            if (m_Workspace == null) return;
+            const float width = 300;
+            CreatePopup(width);
+            m_Popup.style.paddingLeft = m_Popup.style.paddingRight = 0;
+            m_Popup.style.paddingTop = m_Popup.style.paddingBottom = 0;
+            m_Popup.style.borderTopLeftRadius = m_Popup.style.borderTopRightRadius = 20;
+            m_Popup.style.borderBottomLeftRadius = m_Popup.style.borderBottomRightRadius = 20;
+            var control = new CodexModelControl(m_Workspace, ShowModelMenu);
+            m_Popup.Add(control);
+            m_Popup.RegisterCallback<KeyDownEvent>(evt =>
             {
-                return;
-            }
-
-            var items = new List<PopupItem>();
-            foreach (string effort in m_Workspace.Efforts)
-            {
-                string value = effort;
-                items.Add(new PopupItem
-                {
-                    Label = FormatEffort(value),
-                    Selected = value == m_Workspace.SelectedEffort,
-                    Action = () => m_Workspace?.SetEffort(value),
-                });
-            }
-
-            if (items.Count == 0)
-            {
-                items.Add(new PopupItem { Label = "No reasoning levels", Selected = true, Action = () => { } });
-            }
-
-            ShowPopup(m_EffortButton, "Reasoning effort", 220, items, false);
+                if (evt.keyCode != KeyCode.Escape) return;
+                ClosePopup();
+                evt.StopPropagation();
+            }, TrickleDown.TrickleDown);
+            PositionPopup(m_ModelButton, width, control.style.height.value.value);
+            control.schedule.Execute(() => control.Q<SliderInt>().Focus());
         }
 
         void ShowSandboxMenu()
@@ -1454,19 +1610,9 @@ namespace Minerva.Codex
             ShowPopup(m_SandboxButton, "Sandbox", 240, items, false);
         }
 
-        void ShowPopup(
-            VisualElement anchor,
-            string title,
-            float width,
-            List<PopupItem> items,
-            bool searchable,
-            Vector2? at = null)
+        void CreatePopup(float width)
         {
             ClosePopup();
-            if (anchor == null && !at.HasValue)
-            {
-                return;
-            }
 
             m_PopupScrim = new VisualElement { name = "codex-popup-scrim", pickingMode = PickingMode.Position };
             m_PopupScrim.style.position = Position.Absolute;
@@ -1504,7 +1650,18 @@ namespace Minerva.Codex
             m_Popup.style.paddingTop = 8;
             m_Popup.style.paddingBottom = 8;
             rootVisualElement.Add(m_Popup);
+        }
 
+        void ShowPopup(
+            VisualElement anchor,
+            string title,
+            float width,
+            List<PopupItem> items,
+            bool searchable,
+            Vector2? at = null)
+        {
+            if (anchor == null && !at.HasValue) return;
+            CreatePopup(width);
             var header = new Label(title);
             header.style.fontSize = 10;
             header.style.unityFontStyleAndWeight = FontStyle.Bold;
@@ -1562,6 +1719,11 @@ namespace Minerva.Codex
             }
 
             float popupHeight = 8 + 16 + 4 + (searchable ? 28 : 0) + listHeight + 8;
+            PositionPopup(anchor, width, popupHeight, at);
+        }
+
+        void PositionPopup(VisualElement anchor, float width, float popupHeight, Vector2? at = null)
+        {
             m_Popup.style.height = popupHeight;
 
             Rect rootBounds = rootVisualElement.worldBound;
@@ -1577,6 +1739,7 @@ namespace Minerva.Codex
                 Rect anchorBounds = anchor.worldBound;
                 left = anchorBounds.x - rootBounds.x;
                 top = anchorBounds.y - rootBounds.y - popupHeight - 6f;
+                if (top < 8f) top = anchorBounds.yMax - rootBounds.y + 6f;
             }
 
             left = Mathf.Clamp(left, 8f, Mathf.Max(8f, rootVisualElement.layout.width - width - 8f));
@@ -1609,6 +1772,7 @@ namespace Minerva.Codex
                 })
                 {
                     text = (captured.Selected ? "✓  " : "     ") + captured.Label,
+                    tooltip = captured.Label,
                 };
 
                 row.style.height = 26;
@@ -1622,6 +1786,9 @@ namespace Minerva.Codex
                 row.style.color = CodexPalette.Text;
                 row.style.fontSize = 11;
                 row.style.unityTextAlign = TextAnchor.MiddleLeft;
+                row.style.whiteSpace = WhiteSpace.NoWrap;
+                row.style.overflow = Overflow.Hidden;
+                row.style.textOverflow = TextOverflow.Ellipsis;
                 row.style.borderTopLeftRadius = 5;
                 row.style.borderTopRightRadius = 5;
                 row.style.borderBottomLeftRadius = 5;
@@ -1783,16 +1950,6 @@ namespace Minerva.Codex
             m_PopupSelectionIndex = -1;
         }
 
-        static string FormatEffort(string effort)
-        {
-            if (string.IsNullOrEmpty(effort))
-            {
-                return "Default";
-            }
-
-            return char.ToUpperInvariant(effort[0]) + effort.Substring(1);
-        }
-
         static string FormatSandbox(string sandbox)
         {
             return sandbox switch
@@ -1842,7 +1999,7 @@ namespace Minerva.Codex
             UpdateComposer();
             RefreshQueueStrip();
             RefreshInteractionPanel();
-            RefreshAgentsPanel();
+            RefreshRightPanel();
             UpdateContextIndicator();
 
             bool hasError = !string.IsNullOrEmpty(m_Workspace.Error);
@@ -1869,9 +2026,14 @@ namespace Minerva.Codex
 
         void OnPreferencesChanged()
         {
+            bool transcriptChanged =
+                m_ShowReasoning != CodexPreferences.ShowReasoning ||
+                m_ShowToolCalls != CodexPreferences.ShowToolCalls;
             m_ShowContextIndicator = CodexPreferences.ShowContextIndicator;
             m_ShowReasoning = CodexPreferences.ShowReasoning;
             m_ShowToolCalls = CodexPreferences.ShowToolCalls;
+            m_AttachUnityContext = CodexPreferences.AttachUnityContext;
+            UpdateUnityContextButton();
 
             string home = CodexPreferences.CodexHome;
             if (!string.Equals(home, m_CodexHome, StringComparison.OrdinalIgnoreCase))
@@ -1882,7 +2044,10 @@ namespace Minerva.Codex
             }
 
             UpdateContextIndicator();
-            RebuildTranscript();
+            if (transcriptChanged)
+            {
+                RebuildTranscript();
+            }
         }
 
         void OnBackendReloadRequested()
@@ -1943,17 +2108,6 @@ namespace Minerva.Codex
 
             bool available = m_Workspace.SettingsLoaded && !m_Workspace.IsRunning;
 
-            string modelLabel = ModelLabel(m_Workspace.SelectedModel);
-            m_ModelButton.text = $"{modelLabel}  ▾";
-            m_ModelButton.SetEnabled(available && (m_Workspace.Models.Count > 0 || !string.IsNullOrEmpty(m_Workspace.SelectedModel)));
-            m_ModelButton.tooltip = string.IsNullOrEmpty(m_Workspace.SelectedModel)
-                ? "Model"
-                : $"Model: {m_Workspace.SelectedModel}";
-
-            m_EffortButton.text = $"{FormatEffort(m_Workspace.SelectedEffort)}  ▾";
-            m_EffortButton.SetEnabled(available && m_Workspace.Efforts.Count > 0);
-            m_EffortButton.tooltip = "Reasoning effort";
-
             m_SandboxButton.text = $"{FormatSandbox(m_Workspace.SelectedSandbox)}  ▾";
             m_SandboxButton.SetEnabled(available);
             m_SandboxButton.tooltip = "Sandbox";
@@ -1974,24 +2128,6 @@ namespace Minerva.Codex
                     $"{m_Workspace.SettingsSource} · approval {m_Workspace.ApprovalDisplay}";
                 m_SettingsSourceLabel.tooltip = string.Empty;
             }
-        }
-
-        string ModelLabel(string id)
-        {
-            if (string.IsNullOrEmpty(id))
-            {
-                return "Model";
-            }
-
-            foreach (CodexModelInfo model in m_Workspace.Models)
-            {
-                if (model.Matches(id) && !string.IsNullOrEmpty(model.DisplayName))
-                {
-                    return model.DisplayName;
-                }
-            }
-
-            return id;
         }
 
         void UpdateContextIndicator()
@@ -2064,17 +2200,25 @@ namespace Minerva.Codex
             }
 
             bool ready = m_Workspace != null && m_Workspace.IsConnected && m_Workspace.ThreadsLoaded;
+            if (m_Submitting && !ready)
+            {
+                m_Submitting = false;
+                m_SubmissionVersion++;
+            }
             bool running = m_Workspace != null && m_Workspace.IsRunning;
             bool hasContent = !string.IsNullOrWhiteSpace(m_Composer.value) || m_Attachments.Count > 0;
             bool settingsReady = m_Workspace != null && m_Workspace.SettingsLoaded;
             bool waitingForInteraction = m_Workspace != null && m_Workspace.HasPendingInteraction;
             bool archived = m_Workspace != null && m_Workspace.SelectedIsArchived;
 
-            m_Composer.SetEnabled(ready && settingsReady && !waitingForInteraction && !archived);
+            m_Composer.SetEnabled(ready && settingsReady && !waitingForInteraction && !archived && !m_Submitting);
+            m_AddReferenceButton.SetEnabled(!m_Submitting);
+            m_AttachmentStrip.SetEnabled(!m_Submitting);
+            m_ReferenceChipStrip.SetEnabled(!m_Submitting);
 
             bool actionEnabled = running
                 ? m_Workspace != null && m_Workspace.CanStop
-                : ready && settingsReady && hasContent && !waitingForInteraction && !archived;
+                : ready && settingsReady && hasContent && !waitingForInteraction && !archived && !m_Submitting;
 
             m_ActionButton.text = running ? "Stop" : "Send";
             m_ActionButton.SetEnabled(actionEnabled);
@@ -2090,6 +2234,8 @@ namespace Minerva.Codex
             string steerKey = Application.platform == RuntimePlatform.OSXEditor ? "Cmd+Enter" : "Ctrl+Enter";
             string hint = archived
                 ? "Restore this archived conversation to continue"
+                : m_Submitting
+                    ? "Waiting for server confirmation…"
                 : waitingForInteraction
                     ? "Resolve Codex's request above"
                     : running
@@ -2979,14 +3125,15 @@ namespace Minerva.Codex
                 row.style.paddingBottom = 3;
                 row.style.marginBottom = 3;
 
-                var text = new Label(message.Text);
+                string display = CodexUnityContext.StripContext(message.Text);
+                var text = new Label(display);
                 text.style.flexGrow = 1;
                 text.style.fontSize = 10;
                 text.style.color = CodexPalette.Text;
                 text.style.whiteSpace = WhiteSpace.Normal;
                 text.style.overflow = Overflow.Hidden;
                 text.style.maxHeight = 46;
-                text.tooltip = message.Text;
+                text.tooltip = display;
                 row.Add(text);
 
                 var remove = new Button(() => m_Workspace?.RemoveQueuedMessage(message.Id))
@@ -3010,48 +3157,6 @@ namespace Minerva.Codex
                 row.Add(remove);
 
                 m_QueueStrip.Add(row);
-            }
-        }
-
-        /// <summary>
-        /// Moves the composer caret to the end after the text is replaced from
-        /// code. The TextField's visible selection and its text-editing indices
-        /// are different state: if only the text is replaced, the keyboard
-        /// handlers and the IME candidate window keep operating on the old caret,
-        /// which puts the composition window in the wrong place and can throw
-        /// from the next insert.
-        /// </summary>
-        void PlaceComposerCaretAtEnd()
-        {
-            if (m_Composer == null)
-            {
-                return;
-            }
-
-            int end = m_Composer.value?.Length ?? 0;
-
-            // Public path: updates the visible selection and the text editing
-            // state together.
-            m_Composer.SelectRange(end, end);
-
-            try
-            {
-                object utilities = FindEditingUtilities(m_Composer.Q<TextElement>());
-                if (utilities == null)
-                {
-                    return;
-                }
-
-                // The indices the keyboard handlers and the IME position read.
-                // Set them without glyph-index validation, which clamps to 0 while
-                // the element has not been laid out again.
-                SetNonPublicProperty(utilities, "cursorIndexNoValidation", end);
-                SetNonPublicProperty(utilities, "selectIndexNoValidation", end);
-            }
-            catch (Exception)
-            {
-                // The caret is cosmetic; never fail the reference insertion because
-                // this Unity build hides the text-editing utilities.
             }
         }
 
@@ -3182,41 +3287,6 @@ namespace Minerva.Codex
         {
         }
 #endif
-
-        static object FindEditingUtilities(TextElement element)
-        {
-            if (element == null)
-            {
-                return null;
-            }
-
-            object manipulator = null;
-            for (Type type = element.GetType(); type != null && manipulator == null; type = type.BaseType)
-            {
-                foreach (FieldInfo field in type.GetFields(
-                             BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance |
-                             BindingFlags.DeclaredOnly))
-                {
-                    if (field.FieldType.Name == "TextEditingManipulator")
-                    {
-                        manipulator = field.GetValue(element);
-                        break;
-                    }
-                }
-            }
-
-            return manipulator?
-                .GetType()
-                .GetField("editingUtilities", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                ?.GetValue(manipulator);
-        }
-
-        static void SetNonPublicProperty(object target, string name, object value)
-        {
-            target.GetType()
-                .GetProperty(name, BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-                ?.SetValue(target, value);
-        }
 
         void RebuildReferenceChips()
         {
@@ -3405,10 +3475,11 @@ namespace Minerva.Codex
             }
 
             string updated = text.Remove(chip.Start, chip.Length);
+            m_DraftText = updated;
             m_Composer.SetValueWithoutNotify(updated);
             UpdateComposer();
             RebuildReferenceChips();
-            PlaceComposerCaretAtEnd();
+            CodexTextEditing.CaretAtEnd(m_Composer);
         }
 
         static bool IsRemoteReference(string target)
@@ -3540,15 +3611,16 @@ namespace Minerva.Codex
             string inserted = value + token + " ";
             m_Composer.schedule.Execute(() =>
             {
-                if (m_Composer == null)
+                if (m_Composer == null || m_Submitting)
                 {
                     return;
                 }
 
+                m_DraftText = inserted;
                 m_Composer.SetValueWithoutNotify(inserted);
                 m_Composer.Focus();
-                PlaceComposerCaretAtEnd();
-                m_Composer.schedule.Execute(PlaceComposerCaretAtEnd);
+                CodexTextEditing.CaretAtEnd(m_Composer);
+                m_Composer.schedule.Execute(() => CodexTextEditing.CaretAtEnd(m_Composer));
                 UpdateComposer();
                 RebuildReferenceChips();
             });
@@ -3834,6 +3906,7 @@ namespace Minerva.Codex
 
         void AddAttachment(string path)
         {
+            if (m_Submitting) return;
             if (m_Attachments.Count >= 4)
             {
                 m_StatusLabel.text = "At most 4 images per message.";
@@ -3926,7 +3999,14 @@ namespace Minerva.Codex
                         StartFileDrag(captured.Path, Path.GetFileName(captured.Path));
                     }
                 });
-                chip.Add(image);
+                if (attachment.Thumbnail != null) chip.Add(image);
+                else
+                {
+                    var missing = new Label("Missing") { tooltip = attachment.Path };
+                    missing.style.fontSize = 9;
+                    missing.style.color = CodexPalette.Warning;
+                    chip.Add(missing);
+                }
 
                 var remove = new Button(() => RemoveAttachment(captured)) { text = "×" };
                 remove.style.position = Position.Absolute;
@@ -4163,7 +4243,7 @@ namespace Minerva.Codex
 
         void SendComposer(bool steer = false)
         {
-            if (m_Workspace == null)
+            if (m_Workspace == null || m_Submitting)
             {
                 return;
             }
@@ -4175,32 +4255,65 @@ namespace Minerva.Codex
                 return;
             }
 
+            // Slash commands have to stay at the start of the input; a context
+            // block in front of /compact would turn it into ordinary text.
+            if (m_AttachUnityContext && !IsSlashCommand(text))
+            {
+                string context = CodexUnityContext.Capture();
+                if (!string.IsNullOrEmpty(context))
+                {
+                    text = text.Length == 0 ? context : context + "\n\n" + text;
+                }
+            }
+
+            CodexWorkspace workspace = m_Workspace;
+            int submission = ++m_SubmissionVersion;
+            m_Submitting = true;
+            UpdateComposer();
+            void Completed(bool success)
+            {
+                if (this == null || m_Workspace != workspace || submission != m_SubmissionVersion) return;
+                m_Submitting = false;
+                if (success)
+                {
+                    m_FollowTranscript = true;
+                    m_DraftText = string.Empty;
+                    m_Composer.SetValueWithoutNotify(string.Empty);
+                    CodexTextEditing.CaretAtEnd(m_Composer);
+                    m_Composer.schedule.Execute(() => CodexTextEditing.CaretAtEnd(m_Composer));
+                    ClearAttachments();
+                    RebuildReferenceChips();
+                }
+                UpdateComposer();
+            }
+
             bool accepted;
             if (m_Workspace.IsRunning)
             {
                 accepted = steer
-                    ? m_Workspace.SteerMessage(text, imagePaths)
-                    : m_Workspace.QueueMessage(text, imagePaths);
+                    ? m_Workspace.SteerMessage(text, imagePaths, Completed)
+                    : m_Workspace.QueueMessage(text, imagePaths, Completed);
                 if (!accepted && steer)
                 {
-                    accepted = m_Workspace.QueueMessage(text, imagePaths);
+                    accepted = m_Workspace.QueueMessage(text, imagePaths, Completed);
                 }
             }
             else
             {
-                accepted = m_Workspace.SendMessage(text, imagePaths);
+                accepted = m_Workspace.SendMessage(text, imagePaths, Completed);
             }
 
             if (!accepted)
             {
+                m_Submitting = false;
+                UpdateComposer();
                 return;
             }
+        }
 
-            m_FollowTranscript = true;
-            m_Composer.SetValueWithoutNotify(string.Empty);
-            ClearAttachments();
-            RebuildReferenceChips();
-            UpdateComposer();
+        static bool IsSlashCommand(string text)
+        {
+            return text.Length > 1 && text[0] == '/' && !char.IsWhiteSpace(text[1]);
         }
 
         void StopTurn()
@@ -4393,7 +4506,7 @@ namespace Minerva.Codex
             string detail = !string.IsNullOrEmpty(thread.Snippet)
                 ? thread.Snippet
                 : !string.IsNullOrEmpty(thread.Title) && !string.IsNullOrEmpty(thread.Preview)
-                    ? thread.Preview
+                    ? CodexUnityContext.UserText(thread.Preview)
                     : null;
             if (!string.IsNullOrEmpty(detail))
             {
@@ -4535,7 +4648,7 @@ namespace Minerva.Codex
             if (liveTurn == null || m_LiveContainer == null)
             {
                 RebuildTranscript();
-                RefreshAgentsPanel();
+                RefreshRightPanel();
                 return;
             }
 
@@ -4546,7 +4659,7 @@ namespace Minerva.Codex
             RenderTurn(m_LiveContainer, liveTurn, true);
 
             RestoreScroll(previousOffset, stickToBottom);
-            RefreshAgentsPanel();
+            RefreshRightPanel();
         }
 
         void RenderTurn(VisualElement parent, JObject turn, bool isLive)
@@ -4593,7 +4706,6 @@ namespace Minerva.Codex
                         m_ShowReasoning,
                         m_ShowToolCalls,
                         null,
-                        null,
                         CopyMessageText,
                         ForkFromTurn,
                         turnId,
@@ -4615,7 +4727,6 @@ namespace Minerva.Codex
                         item,
                         m_ShowReasoning,
                         m_ShowToolCalls,
-                        null,
                         null,
                         CopyMessageText,
                         ForkFromTurn,
@@ -4745,7 +4856,6 @@ namespace Minerva.Codex
                             m_ShowReasoning,
                             m_ShowToolCalls,
                             id => m_Workspace?.SelectThread(id),
-                            (processId, text) => m_Workspace?.SendTerminalInput(processId, text),
                             CopyMessageText,
                             ForkFromTurn,
                             turnId,
@@ -4840,17 +4950,47 @@ namespace Minerva.Codex
             return scroller.highValue <= 0 || scroller.value >= scroller.highValue - 24;
         }
 
+        void OnTranscriptGeometryChanged(GeometryChangedEvent _)
+        {
+            // Layout can change after the single scheduled scroll in
+            // RestoreScroll (new message, markdown/image layout, composer
+            // resizing). While following, every geometry change is another
+            // chance to reach the real bottom.
+            if (m_FollowTranscript)
+            {
+                ScrollTranscriptToBottom();
+            }
+        }
+
+        void ScrollTranscriptToBottom()
+        {
+            float maxOffset = Math.Max(
+                m_Transcript.verticalScroller.highValue,
+                m_Transcript.contentContainer.layout.height - m_Transcript.layout.height);
+            SetTranscriptScrollOffset(maxOffset);
+        }
+
+        void SetTranscriptScrollOffset(float y)
+        {
+            m_ProgrammaticTranscriptScroll = true;
+            try
+            {
+                m_Transcript.scrollOffset = new Vector2(0, Math.Max(0f, y));
+            }
+            finally
+            {
+                m_ProgrammaticTranscriptScroll = false;
+            }
+        }
+
         void RestoreScroll(Vector2 previousOffset, bool stickToBottom, float previousContentHeight = -1f)
         {
             m_Transcript.schedule.Execute(() =>
             {
                 if (stickToBottom)
                 {
-                    float maxOffset = Math.Max(
-                        m_Transcript.verticalScroller.highValue,
-                        m_Transcript.contentContainer.layout.height - m_Transcript.layout.height);
-                    m_Transcript.scrollOffset = new Vector2(0, Math.Max(0, maxOffset));
                     m_FollowTranscript = true;
+                    ScrollTranscriptToBottom();
                 }
                 else
                 {
@@ -4861,7 +5001,7 @@ namespace Minerva.Codex
                         delta = Math.Max(0f, contentHeight - previousContentHeight);
                     }
 
-                    m_Transcript.scrollOffset = new Vector2(0, previousOffset.y + delta);
+                    SetTranscriptScrollOffset(previousOffset.y + delta);
                 }
             });
         }
@@ -5154,7 +5294,7 @@ namespace Minerva.Codex
 
             if (!string.IsNullOrWhiteSpace(thread.Preview))
             {
-                return Truncate(thread.Preview, 110);
+                return Truncate(CodexUnityContext.UserText(thread.Preview), 110);
             }
 
             return "(untitled)";

@@ -56,15 +56,25 @@ namespace Minerva.Codex
         public bool IsRunning => Status == "running" || Status == "pending";
     }
 
+    /// <summary>A model-advertised speed tier; its id is sent unchanged to the app-server.</summary>
+    internal sealed class CodexServiceTier
+    {
+        public string Id;
+        public string Name;
+        public string Description;
+    }
+
     internal sealed class CodexModelInfo
     {
         public string Id;
         public string CatalogId;
         public string DisplayName;
         public string DefaultEffort;
+        public string DefaultServiceTier;
         public bool Hidden;
         public bool IsDefault;
         public readonly List<string> Efforts = new List<string>();
+        public readonly List<CodexServiceTier> ServiceTiers = new List<CodexServiceTier>();
 
         public bool Matches(string value)
         {
@@ -79,6 +89,23 @@ namespace Minerva.Codex
     /// </summary>
     internal sealed class CodexWorkspace : IDisposable
     {
+        // One in-flight write per thread; Next is the latest immutable intent captured while it runs.
+        sealed class SettingsWrite
+        {
+            public readonly string Model;
+            public readonly string Effort;
+            public readonly string Tier;
+            public SettingsWrite Next;
+
+            public SettingsWrite(string model, string effort, string tier)
+            {
+                Model = model;
+                Effort = effort;
+                Tier = tier;
+            }
+        }
+
+        readonly Dictionary<string, SettingsWrite> m_SettingsWrites = new Dictionary<string, SettingsWrite>();
         const string LocalUserItemId = "local-user";
         const double StreamIntervalSeconds = 0.05;
         const double SearchDebounceSeconds = 0.25;
@@ -103,6 +130,7 @@ namespace Minerva.Codex
         readonly List<CodexSkillInfo> m_Skills = new List<CodexSkillInfo>();
         readonly List<Action<IReadOnlyList<CodexSkillInfo>>> m_SkillWaiters =
             new List<Action<IReadOnlyList<CodexSkillInfo>>>();
+        CodexTerminalSession m_Terminal;
         string m_SkillsLoadedFor;
         bool m_SkillsLoading;
         string m_ArchiveVerifyingThreadId;
@@ -148,6 +176,7 @@ namespace Minerva.Codex
         string m_SettingsSource = "config";
         JToken m_ApprovalPolicy;
         string m_EffortSyncedThreadId;
+        string m_ServiceTier;
 
         int m_QueueGeneration;
 
@@ -236,12 +265,18 @@ namespace Minerva.Codex
         public bool HasPendingApproval => PendingApproval != null;
 
         public bool HasPendingInteraction => HasPendingQuestion || HasPendingApproval;
+        /// <summary>The connection-scoped shell session shared with the terminal window.</summary>
+        public CodexTerminalSession Terminal => m_Terminal;
         public IReadOnlyList<string> SandboxModes => s_SandboxModes;
         public bool SettingsLoaded => m_ConfigLoaded;
         public string SettingsError => m_SettingsError;
         public string SettingsSource => m_SettingsSource;
         public string SelectedModel { get; private set; }
         public string SelectedEffort { get; private set; }
+        /// <summary>Effective speed: config/thread override, then catalog default, then standard.</summary>
+        public string SelectedServiceTier => m_ServiceTier ?? FindModel(SelectedModel)?.DefaultServiceTier ?? "default";
+        public CodexServiceTier FastTier => FindModel(SelectedModel)?.ServiceTiers.Find(tier => tier.Id == "priority" || tier.Id == "fast");
+        public bool FastMode => SelectedServiceTier == "priority" || SelectedServiceTier == "fast";
         public string SelectedSandbox { get; private set; }
         public string ApprovalDisplay => FormatApproval(m_ApprovalPolicy);
 
@@ -324,6 +359,8 @@ namespace Minerva.Codex
             m_ApprovalPolicy = null;
             SelectedModel = null;
             SelectedEffort = null;
+            m_ServiceTier = null;
+            m_SettingsWrites.Clear();
             SelectedSandbox = null;
             m_Models.Clear();
             m_Efforts.Clear();
@@ -356,7 +393,11 @@ namespace Minerva.Codex
                 m_Connection.Notification += OnNotification;
                 m_Connection.ServerRequest += OnServerRequest;
                 m_Client = new CodexClient(m_Connection);
-                m_Client.Initialize(OnInitialized, OnFailed);
+                m_Terminal = new CodexTerminalSession(m_Client);
+                CodexClient client = m_Client;
+                client.Initialize(
+                    result => { if (m_Client == client) OnInitialized(result); },
+                    message => { if (m_Client == client) OnFailed(message); });
             }
             catch (Exception exception)
             {
@@ -1008,7 +1049,8 @@ namespace Minerva.Codex
         /// accepted because the connection is not ready, a turn is already running,
         /// or the text is blank.
         /// </summary>
-        public bool SendMessage(string text, IReadOnlyList<string> imagePaths = null)
+        /// <param name="onCompleted">For an accepted request, receives true only after turn/start acknowledgment; false on failure. Immediate rejection has no callback; disposing the workspace cancels outstanding callbacks.</param>
+        public bool SendMessage(string text, IReadOnlyList<string> imagePaths = null, Action<bool> onCompleted = null)
         {
             bool hasImages = imagePaths != null && imagePaths.Count > 0;
             if (!m_Ready || IsRunning || SelectedIsArchived ||
@@ -1030,11 +1072,11 @@ namespace Minerva.Codex
 
             if (string.IsNullOrEmpty(SelectedThreadId))
             {
-                StartThread(text, imagePaths);
+                StartThread(text, imagePaths, onCompleted);
             }
             else
             {
-                StartTurn(SelectedThreadId, text, imagePaths);
+                StartTurn(SelectedThreadId, text, imagePaths, onCompleted);
             }
 
             return true;
@@ -1044,7 +1086,8 @@ namespace Minerva.Codex
         /// Adds <paramref name="text"/> to the active turn without interrupting it.
         /// Returns false when there is no steerable turn; the caller can queue instead.
         /// </summary>
-        public bool SteerMessage(string text, IReadOnlyList<string> imagePaths = null)
+        /// <param name="onCompleted">Reports server acknowledgment, including a queue fallback. Immediate rejection has no callback; disposing the workspace cancels outstanding callbacks.</param>
+        public bool SteerMessage(string text, IReadOnlyList<string> imagePaths = null, Action<bool> onCompleted = null)
         {
             bool hasImages = imagePaths != null && imagePaths.Count > 0;
             if (!m_Ready || !IsRunning || (string.IsNullOrWhiteSpace(text) && !hasImages) ||
@@ -1060,13 +1103,15 @@ namespace Minerva.Codex
             Status = "Steering...";
             Changed?.Invoke();
 
-            m_Client.SteerTurn(
+            CodexClient client = m_Client;
+            client.SteerTurn(
                 threadId,
                 turnId,
                 trimmed,
                 result =>
                 {
-                    if (SelectedThreadId != threadId)
+                    onCompleted?.Invoke(true);
+                    if (m_Client != client || SelectedThreadId != threadId)
                     {
                         return;
                     }
@@ -1082,17 +1127,19 @@ namespace Minerva.Codex
                 },
                 message =>
                 {
-                    if (SelectedThreadId != threadId)
+                    if (m_Client != client || SelectedThreadId != threadId)
                     {
+                        onCompleted?.Invoke(false);
                         return;
                     }
 
                     Debug.LogWarning($"[Codex] turn/steer failed, queueing instead: {message}");
-                    if (!QueueMessage(trimmed, imagePaths))
+                    if (!QueueMessage(trimmed, imagePaths, onCompleted))
                     {
                         Error = $"Steering failed: {message}";
                         Status = "Steering failed";
                         Changed?.Invoke();
+                        onCompleted?.Invoke(false);
                     }
                 },
                 imagePaths);
@@ -1104,7 +1151,8 @@ namespace Minerva.Codex
         /// Persists a future turn. app-server owns the queue; the next queued item
         /// starts when this thread becomes idle.
         /// </summary>
-        public bool QueueMessage(string text, IReadOnlyList<string> imagePaths = null)
+        /// <param name="onCompleted">Reports whether the server persisted the queued message. Immediate rejection has no callback; disposing the workspace cancels outstanding callbacks.</param>
+        public bool QueueMessage(string text, IReadOnlyList<string> imagePaths = null, Action<bool> onCompleted = null)
         {
             bool hasImages = imagePaths != null && imagePaths.Count > 0;
             if (!m_Ready || (string.IsNullOrWhiteSpace(text) && !hasImages) ||
@@ -1117,13 +1165,15 @@ namespace Minerva.Codex
             string trimmed = text?.Trim() ?? string.Empty;
             Error = null;
 
-            m_Client.AddQueuedTurn(
+            CodexClient client = m_Client;
+            client.AddQueuedTurn(
                 threadId,
                 Guid.NewGuid().ToString("N"),
                 trimmed,
                 _ =>
                 {
-                    if (SelectedThreadId != threadId)
+                    onCompleted?.Invoke(true);
+                    if (m_Client != client || SelectedThreadId != threadId)
                     {
                         return;
                     }
@@ -1134,7 +1184,8 @@ namespace Minerva.Codex
                 },
                 message =>
                 {
-                    if (SelectedThreadId != threadId)
+                    onCompleted?.Invoke(false);
+                    if (m_Client != client || SelectedThreadId != threadId)
                     {
                         return;
                     }
@@ -1275,6 +1326,7 @@ namespace Minerva.Codex
 
             SelectedModel = model;
             CodexModelInfo info = FindModel(model);
+            if (FastMode) m_ServiceTier = FastTier?.Id ?? "default";
             if (info != null && !string.IsNullOrEmpty(info.DefaultEffort))
             {
                 SelectedEffort = info.DefaultEffort;
@@ -1284,7 +1336,7 @@ namespace Minerva.Codex
             m_EffortSyncedThreadId = null;
             RebuildEfforts();
             SettingsChanged?.Invoke();
-            ApplyEffortToThread();
+            ApplySelectedSettings();
         }
 
         public void SetEffort(string effort)
@@ -1298,7 +1350,19 @@ namespace Minerva.Codex
             m_SettingsSource = "custom";
             m_EffortSyncedThreadId = null;
             SettingsChanged?.Invoke();
-            ApplyEffortToThread();
+            ApplySelectedSettings();
+        }
+
+        /// <summary>Selects advertised Fast speed or explicit standard speed, preserving model and reasoning effort.</summary>
+        public void SetFastMode(bool enabled)
+        {
+            if (IsRunning) return;
+            string tier = enabled ? FastTier?.Id : "default";
+            if (tier == null || tier == SelectedServiceTier) return;
+            m_ServiceTier = tier;
+            m_SettingsSource = "custom";
+            SettingsChanged?.Invoke();
+            ApplySelectedSettings();
         }
 
         /// <summary>
@@ -1306,38 +1370,50 @@ namespace Minerva.Codex
         /// turns. The next turn can then omit the effort override, which keeps
         /// Codex's prompt cache path stable.
         /// </summary>
-        void ApplyEffortToThread()
+        void ApplySelectedSettings()
         {
-            if (!m_Ready || m_Client == null || string.IsNullOrEmpty(SelectedThreadId) ||
-                string.IsNullOrEmpty(SelectedEffort))
+            if (!m_Ready || m_Client == null || string.IsNullOrEmpty(SelectedThreadId))
             {
                 return;
             }
 
             string threadId = SelectedThreadId;
-            string effort = SelectedEffort;
+            var write = new SettingsWrite(SelectedModel, SelectedEffort, SelectedServiceTier);
+            if (m_SettingsWrites.TryGetValue(threadId, out SettingsWrite pending))
+            {
+                pending.Next = write;
+                return;
+            }
+            m_SettingsWrites.Add(threadId, write);
+            WriteThreadSettings(threadId, write);
+        }
+
+        void WriteThreadSettings(string threadId, SettingsWrite write)
+        {
             m_Client.UpdateThreadSettings(
                 threadId,
-                effort,
-                _ =>
-                {
-                    if (SelectedThreadId == threadId && SelectedEffort == effort)
-                    {
-                        m_EffortSyncedThreadId = threadId;
-                    }
-                },
-                message =>
-                {
-                    if (SelectedThreadId != threadId)
-                    {
-                        return;
-                    }
+                write.Model,
+                write.Effort,
+                write.Tier,
+                _ => CompleteSettingsWrite(threadId, write, null),
+                message => CompleteSettingsWrite(threadId, write, message));
+        }
 
-                    m_EffortSyncedThreadId = null;
-                    m_SettingsError = "Reasoning effort will apply on the next turn.";
-                    Debug.LogWarning($"[Codex] thread/settings/update failed: {message}");
-                    SettingsChanged?.Invoke();
-                });
+        void CompleteSettingsWrite(string threadId, SettingsWrite write, string error)
+        {
+            if (!m_SettingsWrites.TryGetValue(threadId, out SettingsWrite current) || !ReferenceEquals(current, write)) return;
+            if (write.Next != null)
+            {
+                m_SettingsWrites[threadId] = write.Next;
+                WriteThreadSettings(threadId, write.Next);
+                return;
+            }
+            m_SettingsWrites.Remove(threadId);
+            if (SelectedThreadId != threadId || SelectedModel != write.Model || SelectedEffort != write.Effort || SelectedServiceTier != write.Tier) return;
+            m_EffortSyncedThreadId = error == null ? threadId : null;
+            m_SettingsError = error == null ? null : "Model settings will apply on the next manually started turn.";
+            if (error != null) Debug.LogWarning($"[Codex] thread/settings/update failed: {error}");
+            SettingsChanged?.Invoke();
         }
 
         public void SetSandbox(string sandbox)
@@ -1374,6 +1450,7 @@ namespace Minerva.Codex
                 }
 
                 string effort = config?["model_reasoning_effort"]?.Value<string>();
+                m_ServiceTier = config?["service_tier"]?.Value<string>();
                 if (!string.IsNullOrEmpty(effort))
                 {
                     SelectedEffort = effort;
@@ -1418,6 +1495,7 @@ namespace Minerva.Codex
                         CatalogId = model["id"]?.Value<string>(),
                         DisplayName = model["displayName"]?.Value<string>(),
                         DefaultEffort = model["defaultReasoningEffort"]?.Value<string>(),
+                        DefaultServiceTier = model["defaultServiceTier"]?.Value<string>(),
                         Hidden = model["hidden"]?.Value<bool?>() ?? false,
                         IsDefault = model["isDefault"]?.Value<bool?>() ?? false,
                     };
@@ -1426,6 +1504,14 @@ namespace Minerva.Codex
                     {
                         info.DisplayName = info.Id;
                     }
+
+                    if (model["serviceTiers"] is JArray tiers)
+                        foreach (JToken tier in tiers)
+                            info.ServiceTiers.Add(new CodexServiceTier
+                            {
+                                Id = tier["id"]?.Value<string>(), Name = tier["name"]?.Value<string>(),
+                                Description = tier["description"]?.Value<string>(),
+                            });
 
                     if (model["supportedReasoningEfforts"] is JArray efforts)
                     {
@@ -1556,17 +1642,22 @@ namespace Minerva.Codex
                 return;
             }
 
-            string model = resume["model"]?.Value<string>();
+            // A late resume must not overwrite an edit that is still being written for this thread.
+            m_SettingsWrites.TryGetValue(threadId, out SettingsWrite pending);
+            SettingsWrite desired = pending?.Next ?? pending;
+            m_ServiceTier = desired != null ? desired.Tier : resume["serviceTier"]?.Value<string>();
+
+            string model = desired != null ? desired.Model : resume["model"]?.Value<string>();
             if (!string.IsNullOrEmpty(model))
             {
                 SelectedModel = model;
             }
 
-            string effort = resume["reasoningEffort"]?.Value<string>();
+            string effort = desired != null ? desired.Effort : resume["reasoningEffort"]?.Value<string>();
             if (!string.IsNullOrEmpty(effort))
             {
                 SelectedEffort = effort;
-                m_EffortSyncedThreadId = threadId;
+                m_EffortSyncedThreadId = desired == null ? threadId : null;
             }
 
             string sandbox = MapSandboxPolicy(resume["sandbox"]);
@@ -1636,24 +1727,35 @@ namespace Minerva.Codex
             return true;
         }
 
-        void StartThread(string text, IReadOnlyList<string> imagePaths)
+        void StartThread(string text, IReadOnlyList<string> imagePaths, Action<bool> onCompleted)
         {
-            m_Client.StartThread(
+            CodexClient client = m_Client;
+            client.StartThread(
                 m_ProjectRoot,
                 SelectedModel,
+                SelectedServiceTier,
                 SelectedSandbox,
                 m_ApprovalPolicy,
-                result => OnThreadStarted(result, text, imagePaths),
-                OnSendFailed);
+                result =>
+                {
+                    if (m_Client != client) { onCompleted?.Invoke(false); return; }
+                    OnThreadStarted(result, text, imagePaths, onCompleted);
+                },
+                message =>
+                {
+                    if (m_Client == client) OnSendFailed(message);
+                    onCompleted?.Invoke(false);
+                });
         }
 
-        void OnThreadStarted(JObject result, string text, IReadOnlyList<string> imagePaths)
+        void OnThreadStarted(JObject result, string text, IReadOnlyList<string> imagePaths, Action<bool> onCompleted)
         {
             JObject thread = result?["thread"] as JObject;
             string threadId = thread?["id"]?.Value<string>();
             if (string.IsNullOrEmpty(threadId))
             {
                 OnSendFailed("thread/start returned no thread id");
+                onCompleted?.Invoke(false);
                 return;
             }
 
@@ -1664,7 +1766,7 @@ namespace Minerva.Codex
                 !string.IsNullOrEmpty(thread["title"]?.Value<string>());
             if (!hasStoredPreview)
             {
-                info.Preview = text;
+                info.Preview = CodexUnityContext.UserText(text);
             }
 
             // A thread is only persisted once it has a turn, so it is absent from
@@ -1683,7 +1785,7 @@ namespace Minerva.Codex
             m_QueueGeneration++;
             m_LiveThreadId = threadId;
             Changed?.Invoke();
-            StartTurn(threadId, text, imagePaths);
+            StartTurn(threadId, text, imagePaths, onCompleted);
         }
 
         /// <summary>
@@ -1786,7 +1888,7 @@ namespace Minerva.Codex
                     string type = item["type"]?.Value<string>();
                     if (userText == null && type == "userMessage")
                     {
-                        userText = ExtractTitleUserText(item);
+                        userText = ExtractUserText(item);
                     }
                     else if (assistantText == null && type == "agentMessage")
                     {
@@ -1830,6 +1932,7 @@ namespace Minerva.Codex
             m_Client.StartThread(
                 m_ProjectRoot,
                 model,
+                null,
                 "read-only",
                 new JValue("never"),
                 result => OnTitleThreadStarted(result, prompt),
@@ -1852,6 +1955,7 @@ namespace Minerva.Codex
                 prompt,
                 m_ProjectRoot,
                 m_TitleModel,
+                null,
                 null,
                 null,
                 null,
@@ -1929,7 +2033,8 @@ namespace Minerva.Codex
             }
         }
 
-        static string ExtractTitleUserText(JObject item)
+        /// <summary>Extracts message text for titles and navigation, removing annotations and attached Unity state.</summary>
+        internal static string ExtractUserText(JObject item)
         {
             if (item["content"] is not JArray content)
             {
@@ -1949,7 +2054,7 @@ namespace Minerva.Codex
                 }
             }
 
-            return CodexAnnotations.Clean(builder.ToString().Trim());
+            return CodexUnityContext.UserText(CodexAnnotations.Clean(builder.ToString().Trim()));
         }
 
         static string FindTitleAgentText(JObject turn)
@@ -2013,7 +2118,8 @@ namespace Minerva.Codex
         void StartTurn(
             string threadId,
             string text,
-            IReadOnlyList<string> imagePaths = null)
+            IReadOnlyList<string> imagePaths,
+            Action<bool> onCompleted)
         {
             m_ActiveThreadId = threadId;
             Status = "Starting turn...";
@@ -2023,18 +2129,21 @@ namespace Minerva.Codex
             JObject sandboxPolicy = BuildSandboxPolicy(SelectedSandbox);
             bool effortSynced = m_EffortSyncedThreadId == threadId;
             string effort = effortSynced ? null : SelectedEffort;
-            m_Client.StartTurn(
+            CodexClient client = m_Client;
+            client.StartTurn(
                 threadId,
                 text,
                 SelectedCwd,
                 SelectedModel,
+                SelectedServiceTier,
                 effort,
                 sandboxPolicy,
                 m_ApprovalPolicy,
                 result =>
                 {
-                    if (!IsRunning || m_ActiveThreadId != requested)
+                    if (m_Client != client || !IsRunning || m_ActiveThreadId != requested)
                     {
+                        onCompleted?.Invoke(true);
                         return;
                     }
 
@@ -2058,8 +2167,13 @@ namespace Minerva.Codex
 
                     Status = "Codex is working...";
                     Changed?.Invoke();
+                    onCompleted?.Invoke(true);
                 },
-                OnSendFailed,
+                message =>
+                {
+                    if (m_Client == client) OnSendFailed(message);
+                    onCompleted?.Invoke(false);
+                },
                 imagePaths);
         }
 
@@ -2148,10 +2262,10 @@ namespace Minerva.Codex
                     break;
                 case "command/exec/outputDelta":
                 case "process/outputDelta":
-                    OnProcessOutput(parameters);
+                    m_Terminal?.HandleOutput(parameters);
                     break;
                 case "process/exited":
-                    OnProcessExited(parameters);
+                    m_Terminal?.HandleExit(parameters);
                     break;
                 case "turn/completed":
                     OnTurnCompleted(parameters);
@@ -2226,15 +2340,21 @@ namespace Minerva.Codex
                 return;
             }
 
-            JObject settings = parameters["threadSettings"] as JObject;
-            string effort = settings?["effort"]?.Value<string>();
-            if (string.IsNullOrEmpty(effort))
-            {
-                return;
-            }
+            // Notifications contain server snapshots, which can precede a newer coalesced local intent.
+            if (m_SettingsWrites.ContainsKey(threadId)) return;
 
-            SelectedEffort = effort;
-            m_EffortSyncedThreadId = threadId;
+            JObject settings = parameters["threadSettings"] as JObject;
+            if (settings == null) return;
+            string model = settings["model"]?.Value<string>();
+            if (!string.IsNullOrEmpty(model)) SelectedModel = model;
+            m_ServiceTier = settings["serviceTier"]?.Value<string>();
+            string effort = settings?["effort"]?.Value<string>();
+            if (!string.IsNullOrEmpty(effort))
+            {
+                SelectedEffort = effort;
+                m_EffortSyncedThreadId = threadId;
+            }
+            RebuildEfforts();
             m_SettingsError = null;
             m_SettingsSource = "thread";
             SettingsChanged?.Invoke();
@@ -2679,61 +2799,6 @@ namespace Minerva.Codex
                     ? "Codex is waiting for your approval"
                     : IsRunning ? "Codex is working..." : Status;
             Changed?.Invoke();
-        }
-
-        void OnProcessOutput(JObject parameters)
-        {
-            if (!TryGetLiveThread(parameters, out string threadId))
-            {
-                return;
-            }
-
-            string processId = parameters["processId"]?.Value<string>();
-            string handle = parameters["processHandle"]?.Value<string>();
-            string encoded = parameters["deltaBase64"]?.Value<string>();
-            if (string.IsNullOrEmpty(encoded))
-            {
-                return;
-            }
-
-            JObject item = FindLiveItem("processId", processId) ??
-                           FindLiveItem("processHandle", handle);
-            if (item == null)
-            {
-                return;
-            }
-
-            string delta;
-            try
-            {
-                delta = Encoding.UTF8.GetString(Convert.FromBase64String(encoded));
-            }
-            catch (FormatException)
-            {
-                return;
-            }
-
-            AppendLiveOutput(item, delta);
-            MarkTranscriptChanged(threadId);
-        }
-
-        void OnProcessExited(JObject parameters)
-        {
-            if (!TryGetLiveThread(parameters, out string threadId))
-            {
-                return;
-            }
-
-            string handle = parameters["processHandle"]?.Value<string>();
-            JObject item = FindLiveItem("processHandle", handle);
-            if (item == null)
-            {
-                return;
-            }
-
-            item["exitCode"] = parameters["exitCode"]?.DeepClone() ?? JValue.CreateNull();
-            item["status"] = "completed";
-            MarkTranscriptChanged(threadId);
         }
 
         JObject EnsureLiveItem(string itemId, string type)
@@ -3430,6 +3495,40 @@ namespace Minerva.Codex
                 case "item/tool/requestUserInput":
                     AddQuestionRequest(request, parameters);
                     break;
+                case "execCommandApproval":
+                    AddApproval(new CodexApprovalRequest
+                    {
+                        Id = request["id"],
+                        Kind = CodexApprovalKind.Command,
+                        Legacy = true,
+                        ThreadId = parameters["conversationId"]?.Value<string>(),
+                        ItemId = parameters["callId"]?.Value<string>(),
+                        Reason = parameters["reason"]?.Value<string>(),
+                        Command = JoinLegacyCommand(parameters["command"]),
+                        Cwd = parameters["cwd"]?.Value<string>(),
+                    });
+                    break;
+                case "applyPatchApproval":
+                    var legacyPatch = new CodexApprovalRequest
+                    {
+                        Id = request["id"],
+                        Kind = CodexApprovalKind.FileChange,
+                        Legacy = true,
+                        ThreadId = parameters["conversationId"]?.Value<string>(),
+                        ItemId = parameters["callId"]?.Value<string>(),
+                        Reason = parameters["reason"]?.Value<string>(),
+                        Cwd = parameters["grantRoot"]?.Value<string>(),
+                    };
+                    if (parameters["fileChanges"] is JObject legacyChanges)
+                    {
+                        foreach (JProperty change in legacyChanges.Properties())
+                        {
+                            legacyPatch.Files.Add(change.Name);
+                        }
+                    }
+
+                    AddApproval(legacyPatch);
+                    break;
                 case "item/commandExecution/requestApproval":
                     AddApproval(new CodexApprovalRequest
                     {
@@ -3490,6 +3589,26 @@ namespace Minerva.Codex
                     });
                     break;
             }
+        }
+
+        static string JoinLegacyCommand(JToken command)
+        {
+            if (command is not JArray parts)
+            {
+                return command?.Value<string>() ?? string.Empty;
+            }
+
+            var values = new List<string>();
+            foreach (JToken part in parts)
+            {
+                string value = part?.Value<string>();
+                if (!string.IsNullOrEmpty(value))
+                {
+                    values.Add(value);
+                }
+            }
+
+            return string.Join(" ", values);
         }
 
         void AddQuestionRequest(JObject request, JObject parameters)
@@ -3647,19 +3766,6 @@ namespace Minerva.Codex
             return true;
         }
 
-        public bool SendTerminalInput(string processId, string text)
-        {
-            if (string.IsNullOrEmpty(processId) ||
-                string.IsNullOrWhiteSpace(text) ||
-                m_Client == null)
-            {
-                return false;
-            }
-
-            m_Client.WriteCommandInput(processId, text.TrimEnd() + "\n", null, OnFailed);
-            return true;
-        }
-
         /// <summary>Answers a command/file/permission approval or an MCP elicitation.</summary>
         public bool RespondApproval(
             CodexApprovalRequest request,
@@ -3672,34 +3778,43 @@ namespace Minerva.Codex
             }
 
             JObject result;
-            switch (request.Kind)
+            if (request.Legacy &&
+                (request.Kind == CodexApprovalKind.Command ||
+                 request.Kind == CodexApprovalKind.FileChange))
             {
-                case CodexApprovalKind.Command:
-                case CodexApprovalKind.FileChange:
-                    result = new JObject { ["decision"] = action };
-                    break;
-                case CodexApprovalKind.Permissions:
-                    bool grant = action == "grant_turn" || action == "grant_session";
-                    result = new JObject
-                    {
-                        ["permissions"] = grant
-                            ? request.Permissions?.DeepClone() ?? new JObject()
-                            : new JObject(),
-                    };
-                    if (grant)
-                    {
-                        result["scope"] = action == "grant_session" ? "session" : "turn";
-                    }
+                result = LegacyApprovalResult(action);
+            }
+            else
+            {
+                switch (request.Kind)
+                {
+                    case CodexApprovalKind.Command:
+                    case CodexApprovalKind.FileChange:
+                        result = new JObject { ["decision"] = action };
+                        break;
+                    case CodexApprovalKind.Permissions:
+                        bool grant = action == "grant_turn" || action == "grant_session";
+                        result = new JObject
+                        {
+                            ["permissions"] = grant
+                                ? request.Permissions?.DeepClone() ?? new JObject()
+                                : new JObject(),
+                        };
+                        if (grant)
+                        {
+                            result["scope"] = action == "grant_session" ? "session" : "turn";
+                        }
 
-                    break;
-                default:
-                    result = new JObject { ["action"] = action };
-                    if (action == "accept" && content != null)
-                    {
-                        result["content"] = content;
-                    }
+                        break;
+                    default:
+                        result = new JObject { ["action"] = action };
+                        if (action == "accept" && content != null)
+                        {
+                            result["content"] = content;
+                        }
 
-                    break;
+                        break;
+                }
             }
 
             m_Connection.Respond(request.Id, result);
@@ -3713,8 +3828,37 @@ namespace Minerva.Codex
             return true;
         }
 
+        /// <summary>
+        /// Legacy exec/patch approvals use the ReviewDecision union, not the
+        /// newer accept/acceptForSession/decline/cancel strings.
+        /// </summary>
+        static JObject LegacyApprovalResult(string action)
+        {
+            switch (action)
+            {
+                case "accept":
+                    return new JObject { ["decision"] = "approved" };
+                case "acceptForSession":
+                    return new JObject { ["decision"] = "approved_for_session" };
+                case "cancel":
+                    return new JObject { ["decision"] = "abort" };
+                default:
+                    return new JObject
+                    {
+                        ["decision"] = new JObject
+                        {
+                            ["denied"] = new JObject
+                            {
+                                ["rejection"] = "Declined in Codex Assistant",
+                            },
+                        },
+                    };
+            }
+        }
+
         void OnDisconnected(string reason)
         {
+            m_SettingsWrites.Clear();
             m_Ready = false;
             IsRunning = false;
             IsForking = false;
@@ -3728,6 +3872,7 @@ namespace Minerva.Codex
             ClearAutoTitle();
             StopStreamingUpdates();
             CancelSearchDebounce();
+            m_Terminal?.Disconnect("Disconnected");
             m_ContextUsage.Clear();
             Status = "Disconnected";
             Error = reason;
@@ -4057,8 +4202,8 @@ namespace Minerva.Codex
             {
                 Id = thread["id"]?.Value<string>(),
                 Title = thread["name"]?.Value<string>(),
-                Preview = thread["preview"]?.Value<string>()
-                          ?? thread["title"]?.Value<string>()
+                Preview = CodexUnityContext.UserText(
+                              thread["preview"]?.Value<string>() ?? thread["title"]?.Value<string>())
                           ?? "(untitled)",
                 Cwd = thread["cwd"]?.Value<string>(),
                 ParentThreadId = thread["parentThreadId"]?.Value<string>(),
@@ -4188,10 +4333,12 @@ namespace Minerva.Codex
             ThreadsLoaded = false;
             m_InitialSelectionDone = false;
             StopStreamingUpdates();
+            m_Terminal?.Disconnect("Connection changed");
         }
 
         public void Dispose()
         {
+            m_SettingsWrites.Clear();
             m_Ready = false;
             ThreadsLoaded = false;
             IsRunning = false;
@@ -4220,6 +4367,7 @@ namespace Minerva.Codex
             ClearAutoTitle();
             StopStreamingUpdates();
             CancelSearchDebounce();
+            m_Terminal?.Disconnect("Connection closed");
             m_Connection?.Dispose();
             m_Connection = null;
             m_Client = null;

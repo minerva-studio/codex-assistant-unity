@@ -6,6 +6,36 @@ All notable changes to this package are documented here.
 
 ### Added
 
+- Draft text/image paths survive script reloads. Composer input clears after send/queue/steer acknowledgment,
+  remains available after rejection, and is protected from duplicate sends and late replies after reconnect.
+  Transport write failures now close the failed connection and fail pending callbacks instead of hanging.
+  Late initialization replies from a disposed/replaced client are ignored instead of accessing a released workspace.
+  Changes labels its existing summary as **Recorded** and explains its coverage in the tooltip.
+- Patch readers in Changes and the transcript now include old/new source line numbers, filename-based
+  syntax highlighting using the existing ColorCode dependency, and lazy expandable unchanged-context
+  regions. Source-looking markup stays literal; raw copy text and change totals remain unchanged.
+- Each Changes file header includes **Open** and raw patch **Copy**. Relative paths use
+  conversation cwd, renamed records open their destination, and missing/aggregate targets are disabled.
+- A combined model control card with a discrete reasoning slider, separate Fast lightning button and
+  model-default reasoning reset. The model button opens searchable selection and returns to the card.
+  Fast is driven by model service-tier metadata. Config,
+  resume and live settings sync speed independently of reasoning effort; thread/start, settings/update and
+  turn/start carry the selected tier. Off explicitly requests standard speed; unsupported models disable it.
+- Right-side **Changes / Subagents** tabs with a shared resizable column. Changes lists loaded turns and
+  individual file edits with their status, read-only patch detail, copy and history pagination. Repeated
+  paths remain separate; live aggregate patches disappear on completion. Selection and reading position
+  survive tab switches and background updates. Patches in Changes and the transcript use green/red text
+  and row backgrounds for additions/deletions. File add/delete operations mark every raw content line
+  (including blanks) as added/removed; updates use unified syntax. Copy retains the original text.
+- Changes renders all edits in the selected turn as one continuous multi-file diff with independently
+  foldable headers, paths, addition/deletion counts and wrapping. Latest scope follows new recorded turns;
+  historical scope stays pinned. File jumps and collapse/expand all are optional navigation aids.
+  Repeated edits remain separate; a folded live aggregate is excluded from the recorded-edit totals.
+  File operations use colored symbols beside the filename; exceptional status stays inline, and completed
+  status no longer consumes a separate row. Repeated-edit numbering is part of the filename title.
+  File headers are compact single rows that stay visible while scrolling their diff and are pushed out by
+  the next file. Full paths use tooltips, and patch padding is reduced in the Changes reader.
+
 - JSON-RPC over newline-delimited JSON transport for `codex app-server`, with the reader on a
   background thread and callbacks dispatched to the Unity main thread.
 - Persistent localhost WebSocket app-server per `CODEX_HOME`, with stdio fallback. Domain reloads and
@@ -29,9 +59,16 @@ All notable changes to this package are documented here.
 - `request_user_input` questions render as an answer card above the composer and are sent back as a proper
   app-server response. Stored question/answer wrappers render as question/answer cards instead of raw JSON.
 - Command, file-change and permission approval requests plus standard MCP form/URL elicitations render as
-  interaction cards and send the protocol response instead of leaving the turn waiting.
-- P1 live updates: command/file output, MCP progress, plan steps, turn diff and resolved server requests;
-  running PTY commands accept terminal input.
+  interaction cards and send the protocol response instead of leaving the turn waiting. Legacy
+  `execCommandApproval`/`applyPatchApproval` requests use the same cards and send `ReviewDecision` responses.
+- P1 live updates: command/file output, MCP progress, plan steps, turn diff and resolved server requests.
+  Conversation process output and observed stdin remain read-only; standalone session ids are no longer
+  incorrectly sent to a conversational command's process id.
+- Standalone **Terminal** window with a persistent PowerShell/bash PTY, direct shell syntax, working
+  directory/variables, bottom command/stdin input, history, interrupt, restart, folder selection, copy and
+  clear. Sandboxed `command/exec` and Local `process/spawn` use independent UTF-8 decoders for stdout/stderr.
+  A bounded VT text buffer handles cursor/erase/progress and hidden prompt metadata. The window rebinds
+  after Assistant reconnects and retains its last directory; domain reload creates a fresh shell.
 - Visual refresh of the window: palette, toolbar, compact sidebar rows, card surfaces, composer, empty state
   and a stable leading active-thread indicator.
 - Codex output is no longer wrapped in a bubble; user input keeps a compact right-aligned bubble.
@@ -50,6 +87,18 @@ All notable changes to this package are documented here.
   in messages open on click.
 - Image attachments: file picker, drag/drop, Play Mode Game view capture, thumbnail removal, and `localImage`
   sending (including image-only messages).
+- The composer's **Unity state** toggle prepends a send-time snapshot of the active scene or prefab stage,
+  selection, compile state and recent console errors/warnings. Reading the console temporarily clears the
+  Console toolbar/search filters so hidden severities still produce entry text, then restores them; slash
+  commands are sent unchanged, and queued rows show the user's text without the snapshot. In the transcript
+  the snapshot renders as a compact **Unity state · scene · errors** chip whose details expand on click;
+  Select/Copy still use the full raw message. Thread previews, fallback titles and auto-title input strip the
+  snapshot before truncation, so a new conversation is not named after its Editor state.
+- Clearing the composer after a send now resets the text-editing caret indices too; typing the next message
+  no longer throws `ArgumentOutOfRangeException` from `TextEditingUtilities.ReplaceSelection`.
+- Transcript auto-follow now re-scrolls on content and viewport geometry changes instead of relying on one
+  scheduled pass. Long messages and composer resizing no longer leave the transcript above the bottom, and
+  programmatic scroll updates cannot turn follow off.
 - Optional JSON numbers are read as nullable (`Value<long?>()`), so a live item whose `completedAtMs` is
   still null no longer throws `InvalidCastException` during rendering.
 - The sidebar loads 50 threads and appends older pages with **Load more** (`thread/list` cursor); the

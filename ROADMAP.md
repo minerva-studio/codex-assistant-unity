@@ -11,9 +11,13 @@
 - Composer: send, start a thread on first send, stream assistant deltas, stop a running turn, Enter to send
   or queue, Ctrl+Enter to steer, Shift+Enter for a newline. Queued follow-ups show above the composer and
   auto-dispatch when the turn ends.
+- Serialized composer text/image drafts, server-acknowledged clearing for send/queue/steer, failure recovery,
+  duplicate-send protection and invalidation of late callbacks after connection replacement.
 - Model, reasoning effort and sandbox selectors, seeded from `config/read`, synced from `thread/resume`, and
   sent on `thread/start` / `turn/start`. Effort changes use `thread/settings/update` to keep the cache path
   stable; the transcript follows the bottom unless the reader scrolls up.
+- Model control card with discrete reasoning slider, default-effort reset and independent Fast lightning. Speed syncs
+  from config/resume/notifications and is applied to thread settings and explicit turn requests.
 - Thread navigation: content search, current-project/all-projects scope, titles, archive, fork, and a new
   conversation action. New conversations get a generated title after the first turn, using an optional
   dedicated title model.
@@ -24,7 +28,7 @@
   `send_user_message_question_reply` messages.
 - Command, file-change and permission approvals with allow-once/session/deny, plus standard MCP form/URL
   elicitations in the same interaction card.
-- P1 live updates: command/file output, MCP progress, plan steps, turn diff, terminal input for PTY commands
+- P1 live updates: command/file output, MCP progress, plan steps, turn diff, observed terminal input
   and `serverRequest/resolved` cleanup.
 - Modern visual pass: palette/surface hierarchy, compact toolbar/sidebar, card-based Process and interaction
   surfaces, roomier composer, empty state and stable active-thread indicator. Codex text is unbubbled; user
@@ -49,17 +53,24 @@
 - Thread-list pagination: the sidebar loads 50 threads and appends older pages with **Load more**.
 - Composer wrapping, caret sync after a reference insertion, and Windows IME candidate-window placement via
   IMM32 (the workaround compiles out from 6000.6 on).
+- Unity context attachments: a composer toggle prepends the active scene/prefab, selection, compile state and
+  the latest console errors/warnings to each normal message, captured at send time.
+- Standalone persistent shell terminal: `command/exec` (sandboxed) and `process/spawn` (local), with PTY
+  output, stdin, cwd/variables, history, Ctrl+C, folder selection, restart, copy and clear. Conversation
+  process cards stay read-only because their ids are not standalone session handles.
+- Shared right-side Changes/Subagents tabs. Changes browses recorded per-file patches by turn with status,
+  copy and earlier-history loading; a running aggregate diff is labelled separately and cleared on completion.
+  Changes and transcript patches retain +/- signs with green/red text and row backgrounds.
 
 ## Next
 
-- Legacy `execCommandApproval`/`applyPatchApproval`, MCP device verification and non-standard OpenAI
-  elicitation forms.
-- Standalone `command/exec` / `process/spawn` consoles and persisted plan/diff history panels.
+- MCP device verification and non-standard OpenAI elicitation forms.
+- Investigate persisted plan history separately; aggregate turn diffs remain live-only.
 - Verify composer IME placement on 6000.6+ (the workaround compiles out there) and on macOS.
+- Verify the terminal bash path on macOS/Linux; Windows PowerShell has live protocol/UI checks.
 
 ## Later
 
-- Unity context attachments: selection, scene snapshot, console, compile errors.
 - Unity tools: scene and asset operations with Undo, menu items, play mode control.
 - Detailed token usage and cost display.
 
